@@ -58,6 +58,23 @@ DAY_COLORS = {
 }
 
 
+def _chunk_lines(lines: List[str], limit: int = 1000) -> List[str]:
+    """Regroupe des lignes en blocs de texte ≤ limit caractères (limite Discord : 1024 par champ d'embed)."""
+    chunks: List[str] = []
+    current = ""
+    for line in lines:
+        line = line[:limit]  # une seule ligne ne doit jamais dépasser la limite
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks or ["—"]
+
+
 def create_daily_embeds(plan: WeeklyPlan) -> List[discord.Embed]:
     """Génère une liste d'Embeds distincts, un pour chaque duo (Dîner soir & Déjeuner lendemain)."""
     embeds: List[discord.Embed] = []
@@ -90,12 +107,30 @@ def create_daily_embeds(plan: WeeklyPlan) -> List[discord.Embed]:
         dinner_icon = "🍳" if dinner_slot.is_cooked else "♨️"
         dinner_prep = f"⏱️ ~{dinner_slot.prep_time_min} min" if dinner_slot.prep_time_min else "Prêt à réchauffer"
         dinner_utensils = f" | 🍳 {dinner_slot.utensils}" if dinner_slot.utensils else ""
+        dinner_cost = f" | 💶 ~{dinner_slot.cost_per_portion:.2f} €/repas" if dinner_slot.cost_per_portion else ""
         dinner_info = (
             f"**{dinner_slot.dish_title}**\n"
-            f"*{dinner_prep}{dinner_utensils}*\n"
+            f"*{dinner_prep}{dinner_utensils}{dinner_cost}*\n"
             f"↳ {dinner_slot.notes}"
         )
         embed.add_field(name=f"{dinner_icon} Dîner ({dinner_day})", value=dinner_info, inline=False)
+
+        # Recette détaillée : ce qu'il faut + comment le cuisiner
+        if dinner_slot.ingredients:
+            for i, chunk in enumerate(_chunk_lines([f"• {ing}" for ing in dinner_slot.ingredients])):
+                embed.add_field(
+                    name="🧺 Ingrédients (pour 2 portions)" if i == 0 else "🧺 Ingrédients (suite)",
+                    value=chunk,
+                    inline=False,
+                )
+        if dinner_slot.steps:
+            numbered = [f"**{n}.** {step}" for n, step in enumerate(dinner_slot.steps, start=1)]
+            for i, chunk in enumerate(_chunk_lines(numbered)):
+                embed.add_field(
+                    name="👨‍🍳 Recette pas à pas" if i == 0 else "👨‍🍳 Recette (suite)",
+                    value=chunk,
+                    inline=False,
+                )
 
         # Déjeuner Tupperware
         lunch_info = (
@@ -222,7 +257,7 @@ async def generate_and_send_plan(
         intro_desc += "\n🏠 **Plats/ingrédients du week-end intégrés :** " + ", ".join(f"`{w}`" for w in plan.weekend_items_used)
 
     intro_embed = discord.Embed(
-        title="🍱 Votre Organisation des Repas (Express < 15 min)",
+        title="🍱 Votre Organisation des Repas (Express < 15 min, ~4 € max / repas)",
         description=intro_desc,
         color=0xE60012,
     )

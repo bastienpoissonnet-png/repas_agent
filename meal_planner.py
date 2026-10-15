@@ -47,6 +47,11 @@ except ImportError:
     logger.warning("Package google-genai non disponible. Le moteur fonctionnera en mode local.")
 
 
+# Budget cible : un repas (une portion) ne doit pas coûter plus de ~4 € (8 € la double portion)
+MAX_COST_PER_PORTION_EUR = 4.0
+BUDGET_TOLERANCE = 1.15  # "environ 4 €" (tolérance jusqu'à ~4.60 € avant de redemander une version moins chère)
+
+
 def _normalize_text(text: str) -> str:
     """Normalise une chaîne de texte (minuscules, sans accents) pour la comparaison."""
     text = unicodedata.normalize("NFKD", text).encode("ASCII", "ignore").decode("utf-8")
@@ -73,6 +78,18 @@ class MealSlotSchema(BaseModel):
     notes: str = Field(default="", description="Conseil rapide ou mention tupperware/réchauffage")
     prep_time_min: int = Field(default=10, description="Temps de prépa (< 15 min)")
     utensils: str = Field(default="1 poêle", description="Ustensile principal nécessaire")
+    recipe_ingredients: List[str] = Field(
+        default_factory=list,
+        description="Dîner cuisiné uniquement : ingrédients avec quantités pour 2 portions (ex: 'Filets de poulet — 250g')",
+    )
+    recipe_steps: List[str] = Field(
+        default_factory=list,
+        description="Dîner cuisiné uniquement : 4 à 7 étapes très concrètes pour un débutant (feu, durées, quantités)",
+    )
+    cost_per_portion_eur: float = Field(
+        default=0.0,
+        description="Coût estimé d'UNE portion en euros (doit rester ~4 € maximum, soit 8 € pour la double portion)",
+    )
 
 
 class PlannedPreparationSchema(BaseModel):
@@ -124,9 +141,17 @@ class Recipe:
     title: str
     ingredients: List[Ingredient]
     instructions_brief: str
+    steps: List[str] = field(default_factory=list)
     prep_time_min: int = 10
     utensils: str = "1 poêle"
+    est_cost_per_portion: float = 3.0
     is_leftover_adaptation: bool = False
+
+
+def _format_ingredient(ing: Ingredient) -> str:
+    """Formate un ingrédient pour l'affichage (ex: 'Filets de poulet — 250g')."""
+    name = ing.name.replace(" (placard)", "")
+    return f"{name} — {ing.quantity}" if ing.quantity else name
 
 
 @dataclass
@@ -139,6 +164,9 @@ class MealSlot:
     notes: str = ""
     prep_time_min: int = 10
     utensils: str = ""
+    ingredients: List[str] = field(default_factory=list)  # Recette : ingrédients avec quantités (2 portions)
+    steps: List[str] = field(default_factory=list)  # Recette : étapes détaillées
+    cost_per_portion: float = 0.0  # Coût estimé d'une portion en euros
 
 
 @dataclass
@@ -177,6 +205,7 @@ class WeeklyPlan:
 
 
 # Bibliothèque de recettes de secours (fallback local si LLM indisponible)
+# Quantités données pour 2 portions (1 dîner + 1 tupperware). Coût estimé par portion, toujours <= 4 € (8 € par double portion).
 RECIPE_CATALOG: List[Recipe] = [
     Recipe(
         id="poulet_curry_minute",
@@ -188,8 +217,17 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
         ],
         instructions_brief="Dorer le poulet émincé 5 min à la poêle avec les dés de courgette, lier à la crème et au curry. Servir sur le riz.",
+        steps=[
+            "Mets 300 ml d'eau salée à bouillir dans une casserole, ajoute le riz et laisse cuire 10 min à feu moyen (couvercle).",
+            "Pendant ce temps, coupe le poulet en petits morceaux et la courgette en petits dés.",
+            "Fais chauffer 1 cuillère à soupe d'huile dans une poêle à feu vif, ajoute le poulet et fais-le dorer 5 min en remuant.",
+            "Ajoute les dés de courgette et laisse cuire 4 min en remuant de temps en temps.",
+            "Baisse le feu, verse la crème, ajoute 1 cuillère à café de curry, sale et poivre, mélange 2 min.",
+            "Égoutte le riz et sers-le avec la poêlée. Mets la moitié dans un tupperware pour demain midi.",
+        ],
         prep_time_min=10,
         utensils="1 poêle",
+        est_cost_per_portion=2.8,
     ),
     Recipe(
         id="penne_mozzarella_mutti",
@@ -201,8 +239,17 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
         ],
         instructions_brief="Cuire les penne al dente, verser le coulis chaud avec les tomates cerises et la mozzarella coupée qui fond instantanément.",
+        steps=[
+            "Fais bouillir 1,5 L d'eau avec 1 cuillère à café de sel, ajoute les penne et cuis-les 10 à 11 min (goûte-en une pour vérifier).",
+            "Pendant ce temps, coupe les tomates cerises en deux et la mozzarella en petits cubes.",
+            "Dans une petite casserole, chauffe le coulis avec les tomates cerises 5 min à feu doux, sale et poivre.",
+            "Égoutte les pâtes, remets-les dans la casserole et verse la sauce dessus.",
+            "Ajoute la mozzarella, mélange 1 min hors du feu : elle fond avec la chaleur.",
+            "Sers la moitié, mets le reste dans un tupperware pour demain midi.",
+        ],
         prep_time_min=10,
         utensils="1 casserole",
+        est_cost_per_portion=2.3,
     ),
     Recipe(
         id="saumon_poele_brocolis",
@@ -213,8 +260,16 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
         ],
         instructions_brief="Snacker le saumon 3 min par face à la poêle, cuire les fleurettes de brocolis 5 min dans l'eau bouillante et servir sur le riz.",
+        steps=[
+            "Mets 300 ml d'eau salée à bouillir, ajoute le riz et cuis 10 min à couvert.",
+            "Coupe le brocoli en petites fleurettes et plonge-les 5 min dans l'eau bouillante (ou avec le riz les 5 dernières minutes).",
+            "Fais chauffer 1 cuillère à soupe d'huile dans une poêle à feu moyen-vif.",
+            "Pose les pavés de saumon côté peau, cuis 3 à 4 min, retourne et cuis encore 3 min. Sale et poivre.",
+            "Égoutte riz et brocolis, dresse avec le saumon. Mets la moitié dans un tupperware pour demain.",
+        ],
         prep_time_min=10,
         utensils="1 poêle",
+        est_cost_per_portion=3.8,
     ),
     Recipe(
         id="fajita_bowl_poulet",
@@ -226,8 +281,17 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
         ],
         instructions_brief="Saisir les lamelles de poulet et de poivron 6 min à feu vif, ajouter 2 cuillères de coulis et déposer sur le riz.",
+        steps=[
+            "Mets 300 ml d'eau salée à bouillir, ajoute le riz et cuis 10 min à couvert.",
+            "Coupe le poulet en fines lamelles et le poivron en bandes (retire les graines).",
+            "Chauffe 1 cuillère à soupe d'huile dans une poêle à feu vif, saisis le poulet 4 min en remuant.",
+            "Ajoute les poivrons et cuis 4 min de plus.",
+            "Verse 2 cuillères à soupe de coulis, sale, poivre, ajoute du paprika si tu en as, mélange 2 min.",
+            "Sers sur le riz et garde la moitié en tupperware pour demain midi.",
+        ],
         prep_time_min=12,
         utensils="1 poêle",
+        est_cost_per_portion=2.9,
     ),
     Recipe(
         id="hache_italien_penne",
@@ -238,8 +302,16 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
         ],
         instructions_brief="Émietter le steak haché 4 min dans la poêle, verser le coulis Mutti chaud et mélanger aux penne cuites.",
+        steps=[
+            "Fais bouillir 1,5 L d'eau salée, ajoute les penne et cuis-les 10 à 11 min.",
+            "Pendant ce temps, fais chauffer 1 cuillère à café d'huile dans une poêle à feu vif.",
+            "Émiette les steaks hachés dans la poêle avec une cuillère en bois et cuis 4 min jusqu'à ce qu'il n'y ait plus de rose.",
+            "Verse le coulis, sale, poivre (herbes de Provence si tu as), laisse mijoter 5 min à feu doux.",
+            "Égoutte les pâtes et mélange-les à la sauce. Mets la moitié dans un tupperware.",
+        ],
         prep_time_min=10,
         utensils="1 poêle",
+        est_cost_per_portion=2.4,
     ),
     Recipe(
         id="poelee_champignons_oeufs",
@@ -250,8 +322,16 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Penne Rigate (placard)", "150g", "Épicerie salée", ["penne", "pates"]),
         ],
         instructions_brief="Faire sauter les champignons émincés 5 min dans la poêle, casser 2 œufs par assiette et accompagner de pâtes.",
+        steps=[
+            "Fais bouillir 1,5 L d'eau salée et cuis les pâtes 10 à 11 min.",
+            "Émince les champignons (ou utilise ceux déjà émincés).",
+            "Chauffe 1 cuillère à soupe d'huile dans une poêle à feu vif, ajoute les champignons et cuis 5 min sans trop remuer pour qu'ils dorent. Sale et poivre.",
+            "Pousse les champignons sur le côté, casse les œufs dans la poêle et cuis 3 min jusqu'à ce que le blanc soit pris.",
+            "Égoutte les pâtes, sers avec les champignons et les œufs. Pour le tupperware, mets les œufs durs-cuits (laisse-les bien cuire).",
+        ],
         prep_time_min=10,
         utensils="1 poêle",
+        est_cost_per_portion=1.8,
     ),
     Recipe(
         id="saumon_creme_penne",
@@ -262,8 +342,16 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
         ],
         instructions_brief="Cuire les penne, émietter le saumon poêlé 4 min directement dedans avec la crème fraîche chaude.",
+        steps=[
+            "Fais bouillir 1,5 L d'eau salée et cuis les penne 10 à 11 min.",
+            "Dans une poêle avec un filet d'huile à feu moyen, cuis les pavés de saumon 3 min par face.",
+            "Émiette le saumon à la fourchette directement dans la poêle (retire la peau).",
+            "Ajoute la crème fraîche, sale, poivre, chauffe 2 min à feu doux.",
+            "Égoutte les pâtes, mélange-les à la sauce et sers. Mets la moitié dans un tupperware.",
+        ],
         prep_time_min=10,
         utensils="1 casserole",
+        est_cost_per_portion=3.8,
     ),
     Recipe(
         id="dahl_express_lentilles",
@@ -275,8 +363,16 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
         ],
         instructions_brief="Cuire les lentilles 10 min directement dans le lait de coco et le coulis avec curry/sel, servir sur le riz.",
+        steps=[
+            "Mets 300 ml d'eau salée à bouillir pour le riz, ajoute-le et cuis 10 min à couvert.",
+            "Rince les lentilles corail sous l'eau froide dans une passoire.",
+            "Dans une casserole, mets les lentilles, le lait de coco, le coulis et 20 cl d'eau.",
+            "Ajoute 1 cuillère à café de curry, sale, poivre, et fais cuire 10 à 12 min à feu doux en remuant : les lentilles doivent fondre en purée.",
+            "Sers le dahl sur le riz égoutté. Mets la moitié dans un tupperware pour demain.",
+        ],
         prep_time_min=12,
         utensils="1 casserole",
+        est_cost_per_portion=1.6,
     ),
     Recipe(
         id="omelette_courgettes_fromage",
@@ -288,8 +384,17 @@ RECIPE_CATALOG: List[Recipe] = [
             Ingredient("Penne Rigate (placard)", "150g", "Épicerie salée", ["penne", "pates"]),
         ],
         instructions_brief="Râper la courgette à la poêle 3 min, battre les œufs avec les morceaux de mozzarella, cuire 4 min et servir.",
+        steps=[
+            "Fais bouillir 1,5 L d'eau salée et cuis les penne 10 à 11 min.",
+            "Râpe la courgette (ou coupe-la en tout petits dés) et coupe la mozzarella en cubes.",
+            "Fais revenir la courgette 3 min dans une poêle huilée à feu moyen.",
+            "Bats les œufs dans un bol avec sel et poivre, verse-les sur la courgette, ajoute la mozzarella.",
+            "Laisse cuire 4 min à feu doux jusqu'à ce que l'omelette soit prise, plie-la en deux.",
+            "Sers avec les pâtes. Mets la moitié dans un tupperware pour demain midi.",
+        ],
         prep_time_min=10,
         utensils="1 poêle",
+        est_cost_per_portion=2.2,
     ),
 ]
 
@@ -357,14 +462,42 @@ class MealPlanner:
             "4. RECETTES ULTRA-SIMPLES ET RAPIDES (< 15 MIN) :\n"
             "   - Préparation < 15 min.\n"
             "   - 1 seul ustensile principal (1 poêle ou 1 casserole) pour limiter la vaisselle étudiante.\n"
-            "   - Instructions concises et percutantes.\n\n"
+            "   - L'étudiant ne sait pas cuisiner : pas de technique avancée, des gestes simples.\n\n"
             "5. PLACARD & LISTE DE COURSES MONOPRIX :\n"
             "   - RÈGLE DU PLACARD : L'étudiant a TOUJOURS du riz, des pâtes, du sel, du poivre et de l'huile en réserve chez lui.\n"
             "   - NE METS JAMAIS le riz ni les pâtes dans shopping_list ! Indique-les dans pantry_staples_used.\n"
             "   - La liste shopping_list ne contient QUE les ingrédients manquants à acheter chez Monoprix.\n"
             "   - Si un article correspond à une promotion de la liste fournie, associe-le avec on_promo=true et les détails de réduction.\n"
-            "   - Classe par rayon (Boucherie & Volaille, Poissonnerie, Fruits & Légumes, Crèmerie & Fromages, Épicerie salée...).\n"
+            "   - Classe par rayon (Boucherie & Volaille, Poissonnerie, Fruits & Légumes, Crèmerie & Fromages, Épicerie salée...).\n\n"
+            f"6. BUDGET STRICT : chaque repas (une portion) doit coûter environ {MAX_COST_PER_PORTION_EUR:.0f} € MAXIMUM (soit 8 € pour la double portion préparée le soir).\n"
+            "   - Renseigne cost_per_portion_eur pour chaque dîner cuisiné (coût réel des ingrédients à acheter / 2 portions, "
+            "en comptant la part consommée des produits, pas le prix du paquet entier).\n"
+            "   - Privilégie les ingrédients en promotion et les protéines économiques (oeufs, poulet, lentilles, thon, haché).\n"
+            "   - Évite le saumon/poissons chers sauf si la promo le rend réellement abordable (< 4 € / portion).\n\n"
+            "7. RECETTE DÉTAILLÉE OBLIGATOIRE pour chaque dîner cuisiné (is_cooked=true) :\n"
+            "   - recipe_ingredients : liste des ingrédients AVEC quantités pour les 2 portions (inclus riz/pâtes/épices du placard).\n"
+            "   - recipe_steps : 4 à 7 étapes numérotées, très concrètes (feu, durées, quantités d'eau, quand saler, comment savoir que c'est cuit).\n"
+            "   - Pour les tupperwares du midi et les restes, laisse recipe_ingredients et recipe_steps vides.\n"
         )
+
+    def _request_gemini_json(self, prompt: str, config: Any) -> Dict[str, Any]:
+        """Envoie un prompt à Gemini et renvoie la réponse JSON décodée."""
+        response = self.client.models.generate_content(
+            model=self.MODEL_NAME,
+            contents=prompt,
+            config=config,
+        )
+        return json.loads(response.text)
+
+    @staticmethod
+    def _find_over_budget_dishes(parsed_data: Dict[str, Any]) -> List[str]:
+        """Liste les dîners cuisinés dont le coût par portion dépasse le budget (avec ~15 % de tolérance)."""
+        limit = MAX_COST_PER_PORTION_EUR * BUDGET_TOLERANCE
+        return [
+            s.get("dish_title", "?")
+            for s in parsed_data.get("schedule", [])
+            if s.get("is_cooked") and float(s.get("cost_per_portion_eur") or 0.0) > limit
+        ]
 
     def _call_gemini_planner(
         self,
@@ -403,14 +536,22 @@ class MealPlanner:
         )
 
         logger.info("Envoi de la requête à %s...", self.MODEL_NAME)
-        response = self.client.models.generate_content(
-            model=self.MODEL_NAME,
-            contents=user_prompt,
-            config=config,
-        )
+        parsed_data = self._request_gemini_json(user_prompt, config)
 
-        raw_json = response.text
-        parsed_data = json.loads(raw_json)
+        # Contrôle du budget : si un repas dépasse ~4 € (8 € la double portion), on redemande une version moins chère (1 seul essai)
+        over_budget = self._find_over_budget_dishes(parsed_data)
+        if over_budget:
+            logger.warning("Repas au-dessus du budget (%s). Nouvelle demande à Gemini.", over_budget)
+            retry_prompt = (
+                f"{user_prompt}\n\n"
+                f"ATTENTION : ta proposition précédente dépassait le budget de {MAX_COST_PER_PORTION_EUR:.0f} € par repas (8 € par double portion) "
+                f"pour : {', '.join(over_budget)}. Remplace ces plats par des recettes nettement moins chères "
+                f"(oeufs, lentilles, poulet en promo, haché...) et recalcule cost_per_portion_eur."
+            )
+            try:
+                parsed_data = self._request_gemini_json(retry_prompt, config)
+            except Exception as err:
+                logger.warning("Seconde tentative Gemini échouée (%s). Conservation de la première réponse.", err)
 
         # Conversion du schéma JSON vers les dataclasses internes
         schedule = [
@@ -423,6 +564,9 @@ class MealPlanner:
                 notes=s.get("notes", ""),
                 prep_time_min=s.get("prep_time_min", 10),
                 utensils=s.get("utensils", "1 poêle"),
+                ingredients=list(s.get("recipe_ingredients") or []),
+                steps=list(s.get("recipe_steps") or []),
+                cost_per_portion=float(s.get("cost_per_portion_eur") or 0.0),
             )
             for s in parsed_data.get("schedule", [])
         ]
@@ -576,6 +720,8 @@ class MealPlanner:
     ) -> float:
         if recipe.id in used_recipes_ids:
             return -100.0
+        if recipe.est_cost_per_portion > MAX_COST_PER_PORTION_EUR:
+            return -100.0
 
         score = 10.0
         norm_inventory = [_normalize_text(it) for it in raw_inventory]
@@ -706,9 +852,12 @@ class MealPlanner:
                     meal_type="Dîner",
                     dish_title=best_recipe.title,
                     is_cooked=True,
-                    notes=f"Cuisiner en DOUBLE portion ({best_recipe.instructions_brief})",
+                    notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)",
                     prep_time_min=best_recipe.prep_time_min,
                     utensils=best_recipe.utensils,
+                    ingredients=[_format_ingredient(i) for i in best_recipe.ingredients],
+                    steps=list(best_recipe.steps) or [best_recipe.instructions_brief],
+                    cost_per_portion=best_recipe.est_cost_per_portion,
                 )
             )
             schedule.append(
@@ -720,6 +869,7 @@ class MealPlanner:
                     tupperware_origin=dinner_day,
                     notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
                     prep_time_min=0,
+                    cost_per_portion=best_recipe.est_cost_per_portion,
                 )
             )
 

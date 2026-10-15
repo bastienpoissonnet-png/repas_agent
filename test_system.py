@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from meal_planner import MealPlanner, RECIPE_CATALOG, Ingredient
 from monoprix_client import MonoprixClient, get_promotions
-from bot import create_menu_embed, create_daily_embeds, create_shopping_embed
+from bot import _chunk_lines, create_menu_embed, create_daily_embeds, create_shopping_embed
 
 
 class TestMonoprixClient(unittest.TestCase):
@@ -180,6 +180,9 @@ class TestGeminiLLMPlanner(unittest.TestCase):
                     "notes": "Cuisiner en double portion (1 part ce soir, 1 part demain midi)",
                     "prep_time_min": 10,
                     "utensils": "1 poêle",
+                    "recipe_ingredients": ["Oeufs — 4", "Oignons — 3", "Riz basmati — 150g"],
+                    "recipe_steps": ["Cuis le riz 10 min.", "Émince les oignons et fais-les dorer 5 min.", "Ajoute les oeufs battus et brouille 3 min.", "Mélange avec le riz."],
+                    "cost_per_portion_eur": 0.8,
                 },
                 {
                     "day": "Jeudi midi",
@@ -199,6 +202,9 @@ class TestGeminiLLMPlanner(unittest.TestCase):
                     "notes": "Cuisiner en double portion",
                     "prep_time_min": 10,
                     "utensils": "1 poêle",
+                    "recipe_ingredients": ["Filets de poulet — 250g", "Courgettes — 1 pièce", "Riz basmati — 150g"],
+                    "recipe_steps": ["Cuis le riz 10 min.", "Dore le poulet 5 min.", "Ajoute les courgettes 4 min.", "Sers et mets la moitié en tupperware."],
+                    "cost_per_portion_eur": 3.2,
                 },
                 {
                     "day": "Vendredi midi",
@@ -275,6 +281,113 @@ class TestGeminiLLMPlanner(unittest.TestCase):
             self.assertNotIn("riz", item.name.lower())
             self.assertNotIn("pates", item.name.lower())
 
+        # La recette détaillée et le coût sont bien repris pour le dîner cuisiné
+        dinner = plan.schedule[0]
+        self.assertEqual(len(dinner.ingredients), 3)
+        self.assertGreaterEqual(len(dinner.steps), 4)
+        self.assertAlmostEqual(dinner.cost_per_portion, 0.8)
+        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+
+    @staticmethod
+    def _minimal_plan_json(dish: str, cost: float) -> str:
+        """Réponse Gemini minimale (1 duo Jeudi soir / Vendredi midi) avec un coût donné."""
+        return json.dumps({
+            "start_day": "Jeudi soir",
+            "schedule": [
+                {
+                    "day": "Jeudi soir", "meal_type": "Dîner", "dish_title": dish, "is_cooked": True,
+                    "notes": "Double portion", "prep_time_min": 10, "utensils": "1 poêle",
+                    "recipe_ingredients": ["Ingrédient — 100g"],
+                    "recipe_steps": ["Étape 1", "Étape 2", "Étape 3", "Étape 4"],
+                    "cost_per_portion_eur": cost,
+                },
+                {
+                    "day": "Vendredi midi", "meal_type": "Déjeuner", "dish_title": f"Tupperware : {dish}",
+                    "is_cooked": False, "tupperware_origin": "Jeudi soir", "notes": "Tupperware",
+                    "prep_time_min": 0, "utensils": "",
+                },
+            ],
+            "preparations": [],
+            "shopping_list": [],
+            "weekend_items_used": [],
+            "pantry_staples_used": [],
+            "total_estimated_price": 0.0,
+        })
+
+    @patch("meal_planner.genai.Client")
+    def test_over_budget_triggers_one_retry(self, mock_client_cls):
+        """Un repas à ~11 €/portion doit déclencher une seconde demande et retenir la version abordable."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        mock_client.models.generate_content.side_effect = [
+            MagicMock(text=self._minimal_plan_json("Entrecôte & gratin dauphinois", 11.0)),
+            MagicMock(text=self._minimal_plan_json("Omelette aux oignons & riz", 1.5)),
+        ]
+
+        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+
+        self.assertEqual(mock_client.models.generate_content.call_count, 2)
+        retry_prompt = mock_client.models.generate_content.call_args_list[1].kwargs["contents"]
+        self.assertIn("dépassait le budget", retry_prompt)
+        self.assertIn("Entrecôte", retry_prompt)
+        self.assertEqual(plan.schedule[0].dish_title, "Omelette aux oignons & riz")
+        self.assertLessEqual(plan.schedule[0].cost_per_portion, 4.0)
+
+    @patch("meal_planner.genai.Client")
+    def test_within_budget_does_not_retry(self, mock_client_cls):
+        """Un repas à ~3.8 € (dans la limite de ~4 € / 8 € double portion) ne relance pas Gemini."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        mock_client.models.generate_content.return_value = MagicMock(
+            text=self._minimal_plan_json("Pavé de saumon", 3.8)
+        )
+
+        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
+        planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+
+    @patch("meal_planner.genai.Client")
+    def test_system_prompt_contains_budget_and_recipe_rules(self, mock_client_cls):
+        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
+        prompt = planner._build_system_prompt()
+        self.assertIn("BUDGET STRICT", prompt)
+        self.assertIn("4 €", prompt)
+        self.assertIn("8 €", prompt)
+        self.assertIn("recipe_steps", prompt)
+        self.assertIn("recipe_ingredients", prompt)
+
+
+class TestBudgetAndRecipes(unittest.TestCase):
+    """Budget ~4 € par repas (8 € double portion) et recettes détaillées (moteur de secours, sans LLM)."""
+
+    def setUp(self):
+        self.planner = MealPlanner(promotions=get_promotions())
+
+    def test_catalog_recipes_are_affordable_and_detailed(self):
+        for recipe in RECIPE_CATALOG:
+            self.assertLessEqual(
+                recipe.est_cost_per_portion, 4.0, f"'{recipe.title}' dépasse le budget de 4 €/repas"
+            )
+            self.assertGreaterEqual(len(recipe.steps), 4, f"'{recipe.title}' n'a pas assez d'étapes détaillées")
+            self.assertTrue(recipe.ingredients)
+
+    def test_every_cooked_dinner_has_recipe_and_cost(self):
+        plan = self.planner.build_plan("rien", current_date=datetime(2026, 10, 5))
+        cooked = [s for s in plan.schedule if s.is_cooked]
+        self.assertEqual(len(cooked), 4)
+        for slot in cooked:
+            self.assertTrue(slot.ingredients, f"{slot.dish_title} : ingrédients manquants")
+            self.assertGreaterEqual(len(slot.steps), 4, f"{slot.dish_title} : étapes manquantes")
+            self.assertGreater(slot.cost_per_portion, 0)
+            self.assertLessEqual(slot.cost_per_portion, 4.0)
+
+    def test_recipe_ingredients_hide_pantry_label(self):
+        plan = self.planner.build_plan("rien", current_date=datetime(2026, 10, 5))
+        for slot in plan.schedule:
+            for ing in slot.ingredients:
+                self.assertNotIn("(placard)", ing)
+
 
 class TestDiscordEmbeds(unittest.TestCase):
     """Vérifie que les Embeds découpés par jour et de courses se génèrent proprement."""
@@ -293,6 +406,31 @@ class TestDiscordEmbeds(unittest.TestCase):
         shopping_embed = create_shopping_embed(plan)
         self.assertIsNotNone(shopping_embed.title)
         self.assertGreater(len(shopping_embed.fields), 0)
+
+    def test_daily_embed_shows_recipe_and_cost(self):
+        plan = MealPlanner(promotions=get_promotions()).build_plan("rien", current_date=datetime(2026, 10, 8))
+        embed = create_daily_embeds(plan)[0]
+        names = [f.name for f in embed.fields]
+        self.assertTrue(any("Ingrédients" in n for n in names))
+        self.assertTrue(any("Recette" in n for n in names))
+        dinner_field = next(f for f in embed.fields if f.name.startswith(("🍳", "♨️")))
+        self.assertIn("€/repas", dinner_field.value)
+
+    def test_embeds_respect_discord_limits(self):
+        """Champs ≤ 1024 caractères et embed ≤ 6000, même avec une recette très longue."""
+        long_steps = [f"Étape {i} : " + "détail très long " * 15 for i in range(1, 9)]
+        plan = MealPlanner(promotions=get_promotions()).build_plan("rien", current_date=datetime(2026, 10, 8))
+        plan.schedule[0].steps = long_steps
+        for embed in create_daily_embeds(plan):
+            for f in embed.fields:
+                self.assertLessEqual(len(f.value), 1024)
+            self.assertLessEqual(len(embed), 6000)
+
+    def test_chunk_lines_limits(self):
+        chunks = _chunk_lines(["x" * 400] * 5, limit=1000)
+        self.assertTrue(all(len(c) <= 1000 for c in chunks))
+        self.assertEqual(sum(c.count("x") for c in chunks), 2000)
+        self.assertEqual(_chunk_lines([]), ["—"])
 
 
 if __name__ == "__main__":
