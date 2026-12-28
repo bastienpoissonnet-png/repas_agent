@@ -171,3 +171,51 @@ Affiche le manuel d'utilisation rapide et les rappels des règles logistiques :
 * **Asynchronisme :** Les requêtes HTTP et le calcul de planning sont exécutés de façon non bloquante (`asyncio.run_in_executor`) pour préserver la réactivité du bot Discord.
 * **Sécurité des tokens :** Le token Discord et les identifiants sensibles sont isolés dans `.env` et strictement exclus par `.gitignore`.
 
+---
+
+## 🐳 7. Déploiement 24/7 sur un NAS (Docker Compose)
+
+### Option A — Via SSH (recommandé)
+
+```bash
+# Se connecter au NAS en SSH
+ssh <utilisateur>@100.90.178.48
+
+# Se placer dans votre dossier Docker puis cloner le dépôt
+cd /volume1/docker   # adaptez le chemin selon votre NAS
+git clone git@github.com:bastienpoissonnet-png/repas_agent.git
+# (ou en HTTPS si le dépôt est public et qu'aucune clé SSH n'est sur le NAS)
+cd repas_agent
+
+# Créer le fichier .env à partir du gabarit et renseigner les tokens
+cp .env.example .env
+nano .env
+
+# Construire et lancer le conteneur en arrière-plan
+docker compose up -d --build
+
+# Suivre les logs
+docker compose logs -f
+```
+
+### Option B — Via l'interface web Docker du NAS (ex. UGREEN UGOS Pro)
+
+1. Copiez les fichiers du dépôt (dont `Dockerfile`, `docker-compose.yml`, `requirements.txt`, `bot.py`, `meal_planner.py`, `monoprix_client.py`) ainsi que votre `.env` rempli dans un dossier partagé Docker (ex. `docker/repas_agent`).
+2. Ouvrez l'application **Docker** > **Projet** > **Créer**.
+3. Sélectionnez le dossier contenant `docker-compose.yml`, puis cliquez sur **Déployer**.
+
+### Mise à jour et arrêt
+
+```bash
+# Mettre à jour après un push sur GitHub
+cd /chemin/vers/repas_agent
+git pull && docker compose up -d --build
+
+# Arrêter le conteneur
+docker compose down
+```
+
+> ⚠️ **Ne lancez jamais le bot en double :** arrêtez toute instance locale (`python bot.py`) avant de démarrer le conteneur sur le NAS, sinon les deux instances se connecteront avec le même `DISCORD_TOKEN` et répondront en double (ou provoqueront des conflits Discord).
+
+> 🕐 Le conteneur est configuré en `TZ=Europe/Paris` afin que la détection automatique du jour courant dans `meal_planner.py` corresponde à l'heure française.
+

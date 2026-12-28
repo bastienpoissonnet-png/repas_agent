@@ -249,7 +249,7 @@ async def generate_and_send_plan(
     promotions = await loop.run_in_executor(None, client.get_promotions)
 
     planner = MealPlanner(promotions=promotions)
-    plan = planner.build_plan(user_inventory_text)
+    plan = await loop.run_in_executor(None, planner.build_plan, user_inventory_text)
 
     # 1. Message d'en-tête informatif
     intro_desc = f"Planning optimisé calculé pour : **{plan.start_day} ➔ Vendredi midi**."

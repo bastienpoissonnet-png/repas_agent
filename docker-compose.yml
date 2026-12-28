@@ -1,0 +1,16 @@
+services:
+  repas-agent:
+    build: .
+    image: repas-agent:latest
+    container_name: repas-agent
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      - TZ=Europe/Paris
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
