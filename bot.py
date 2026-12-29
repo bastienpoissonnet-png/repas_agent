@@ -25,6 +25,7 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from database import RepasDB, STORE_LABELS, VALID_STORES
+from google_tasks_client import GoogleTasksClient
 from meal_planner import MealPlanner, WeeklyPlan
 from open_prices_client import OpenPricesClient
 from vision_parser import ImageParseResultSchema, VisionParser
@@ -90,6 +91,7 @@ _FREEFORM_TRIGGERS = (
 _db: Optional[RepasDB] = None
 _vision_parser: Optional[VisionParser] = None
 _open_prices: Optional[OpenPricesClient] = None
+_google_tasks: Optional[GoogleTasksClient] = None
 _last_reminder_message_id: Optional[int] = None
 
 
@@ -112,6 +114,13 @@ def get_open_prices_client() -> OpenPricesClient:
     if _open_prices is None:
         _open_prices = OpenPricesClient()
     return _open_prices
+
+
+def get_google_tasks_client() -> GoogleTasksClient:
+    global _google_tasks
+    if _google_tasks is None:
+        _google_tasks = GoogleTasksClient()
+    return _google_tasks
 
 
 intents = discord.Intents.default()
@@ -536,10 +545,22 @@ class PlanActionView(discord.ui.View):
         button.disabled = True
         button.label = "Validé"
         await interaction.response.edit_message(view=self)
-        await interaction.followup.send(
-            f"✅ **{saved} repas** enregistrés dans l'historique (évités pendant 3 semaines).",
-            ephemeral=True,
-        )
+
+        msg = f"✅ **{saved} repas** enregistrés dans l'historique (évités pendant 3 semaines)."
+        gtasks = get_google_tasks_client()
+        if gtasks.is_configured:
+            try:
+                loop = asyncio.get_running_loop()
+                res = await loop.run_in_executor(None, gtasks.sync_plan, self.plan)
+                msg += (
+                    f"\n📋 **{res['tasks_created']} tâches** synchronisées dans Google Tasks "
+                    f"(**{res['list_name']}** — {STORE_LABELS.get(res['store'], res['store'])})."
+                )
+            except Exception as exc:
+                logger.exception("Erreur synchro Google Tasks : %s", exc)
+                msg += f"\n⚠️ Synchro Google Tasks échouée : `{exc}`"
+
+        await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(label="Favori", style=discord.ButtonStyle.secondary, emoji="⭐")
     async def favorite_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

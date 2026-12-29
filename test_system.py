@@ -13,6 +13,7 @@ import httpx
 
 import bot
 from database import RepasDB
+from google_tasks_client import GoogleTasksClient
 from meal_planner import MealPlanner, StoreComparison, WeeklyPlan
 from open_prices_client import OpenPricesClient, infer_department
 from vision_parser import ImageParseResultSchema, ParsedPriceItemSchema, VisionParser
@@ -500,6 +501,54 @@ class TestBotFormatting(unittest.TestCase):
         self.assertIn("1.89 € / unité", articles_text)
         self.assertIn("×2", articles_text)
         self.assertIn("3.78 €", embed.fields[-1].value)
+
+
+class TestGoogleTasksClient(unittest.TestCase):
+    def test_unconfigured_raises(self):
+        gt = GoogleTasksClient(client_id="", client_secret="", refresh_token="")
+        self.assertFalse(gt.is_configured)
+        db = RepasDB(":memory:")
+        plan = MealPlanner(db=db, api_key="", client=None).build_plan("rien", current_date=datetime(2026, 10, 8))
+        with self.assertRaises(RuntimeError):
+            gt.sync_plan(plan)
+
+    def test_sync_plan_creates_list_clears_and_pushes_tasks(self):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            ct = request.headers.get("content-type", "")
+            body = json.loads(request.content.decode()) if (request.content and "json" in ct) else None
+            calls.append((request.method, request.url.path, body))
+            if request.url.path == "/token":
+                return httpx.Response(200, json={"access_token": "tok_123"})
+            if request.method == "GET" and request.url.path == "/tasks/v1/users/@me/lists":
+                return httpx.Response(200, json={"items": [{"id": "list_1", "title": "🛒 Courses MealOps"}]})
+            if request.method == "GET" and request.url.path == "/tasks/v1/lists/list_1/tasks":
+                return httpx.Response(200, json={"items": [{"id": "old_1", "title": "Ancien article"}]})
+            if request.method == "DELETE" and request.url.path == "/tasks/v1/lists/list_1/tasks/old_1":
+                return httpx.Response(204)
+            if request.method == "POST" and request.url.path == "/tasks/v1/lists/list_1/tasks":
+                return httpx.Response(200, json={"id": "new_task", "title": body["title"]})
+            return httpx.Response(404, json={})
+
+        db = RepasDB(":memory:")
+        plan = MealPlanner(db=db, api_key="", client=None).build_plan("rien", current_date=datetime(2026, 10, 8))
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            gt = GoogleTasksClient(
+                client_id="cid",
+                client_secret="csec",
+                refresh_token="rtok",
+                http_client=http_client,
+            )
+            res = gt.sync_plan(plan)
+
+        self.assertEqual(res["tasklist_id"], "list_1")
+        self.assertEqual(res["deleted_previous"], 1)
+        self.assertEqual(res["tasks_created"], len(plan.shopping_list) + 1)
+
+        posted_titles = [b["title"] for m, p, b in calls if m == "POST" and p.endswith("/tasks")]
+        self.assertTrue(posted_titles[-1].startswith("🍱 Menu"))
 
 
 if __name__ == "__main__":

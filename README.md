@@ -31,6 +31,8 @@ repas_agent/
 ├── database.py            # Couche SQLite persistante (prices, meal_history, profile, pantry)
 ├── open_prices_client.py  # Client API Open Food Facts Open Prices
 ├── vision_parser.py       # Parseur Gemini Vision pour tickets de caisse & prospectus promos
+├── google_tasks_client.py # Synchronisation optionnelle vers Google Tasks (Option 1)
+├── setup_google_tasks.py  # Assistant OAuth2 local (1 seule fois) pour obtenir le refresh_token
 ├── test_system.py         # Suite de tests unitaires V2 (100% isolée, sans réseau)
 ├── Dockerfile             # Image Python 3.11-slim non-root (TZ=Europe/Paris)
 ├── docker-compose.yml     # Volume nommé repas_data:/app/data + restart: unless-stopped
@@ -51,7 +53,7 @@ Le bot écoute dans le salon configuré (`DISCORD_CHANNEL_ID`).
 ### Boutons sur le planning généré
 - `🔄 Changer un jour` — remplace un seul soir (et son tupperware du lendemain) avec motif optionnel et recalcule la liste de courses.
 - `🏪 Voir Monoprix / Voir E.Leclerc` — bascule l'affichage du panier sur l'autre enseigne.
-- `✅ Valider le planning` — enregistre les plats dans l'historique (anti-répétition).
+- `✅ Valider le planning` — enregistre les plats dans l'historique (anti-répétition) et synchronise automatiquement le menu + les articles dans **Google Tasks** (`🛒 Courses MealOps`) si configuré.
 - `⭐ Favori` — ajoute/retire un plat de tes favoris.
 
 ### Commandes Slash
@@ -116,5 +118,11 @@ sudo docker compose logs -f
 ### Premiers réglages dans Discord après déploiement
 1. `/profil definir` avec `ville_leclerc`, `ville_monoprix`, ton `materiel` et tes `bannis`.
 2. `/prix synchro` pour pré-remplir ta base avec les prix Open Prices récents (puis envoie une photo de ticket à chaque passage en caisse).
+
+### Optionnel : activer la synchronisation Google Tasks
+1. Dans [Google Cloud Console](https://console.cloud.google.com/), active **Google Tasks API** (`tasks.googleapis.com`).
+2. **Écran de consentement OAuth** : type *Externe*, mode *Test*, ajoute ton adresse `@gmail.com` dans *Utilisateurs tests*.
+3. **Identifiants → ID client OAuth → Application de bureau**.
+4. Lance une seule fois sur ton PC : `python setup_google_tasks.py` puis colle les 3 variables affichées dans le `.env` du NAS et redémarre (`sudo docker compose up -d --build`).
 
 > ⚠️ **Ne lance jamais le bot en double** (PC + NAS avec le même `DISCORD_TOKEN`).
