@@ -320,6 +320,55 @@ class RepasDB:
             )
             return cur.rowcount
 
+    def delete_price(self, query: str, store: Optional[str] = None) -> int:
+        """Supprime un produit par correspondance exacte (ou unique par sous-chaîne)."""
+        q_norm = normalize_text(query)
+        if not q_norm:
+            return 0
+        norm_store = _normalize_store(store) if store else None
+
+        with self._connect() as conn:
+            if norm_store:
+                cur = conn.execute(
+                    "DELETE FROM prices WHERE product_key = ? AND store = ?",
+                    (q_norm, norm_store),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM prices WHERE product_key = ?",
+                    (q_norm,),
+                )
+            if cur.rowcount > 0:
+                return cur.rowcount
+
+            # Fallback non ambigu : uniquement si une seule product_key contient la requête
+            if norm_store:
+                rows = conn.execute(
+                    "SELECT DISTINCT product_key FROM prices WHERE store = ? AND product_key LIKE ?",
+                    (norm_store, f"%{q_norm}%"),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT product_key FROM prices WHERE product_key LIKE ?",
+                    (f"%{q_norm}%",),
+                ).fetchall()
+
+            if len(rows) != 1:
+                return 0
+
+            matched_key = rows[0]["product_key"]
+            if norm_store:
+                cur = conn.execute(
+                    "DELETE FROM prices WHERE product_key = ? AND store = ?",
+                    (matched_key, norm_store),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM prices WHERE product_key = ?",
+                    (matched_key,),
+                )
+            return cur.rowcount
+
     def find_best_price(
         self,
         query: str,

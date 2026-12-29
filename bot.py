@@ -330,7 +330,10 @@ def create_shopping_embed(plan: WeeklyPlan, store: Optional[str] = None) -> disc
 def create_receipt_preview_embed(parsed: ImageParseResultSchema) -> discord.Embed:
     doc_label = "Ticket de caisse" if parsed.doc_type == "ticket" else "Prospectus / Promo"
     store_label = STORE_LABELS.get(parsed.store, "Magasin non détecté")
-    total = sum(it.price for it in parsed.items)
+    total = sum(
+        (it.line_total if it.line_total > 0 else round(it.price * max(1, it.quantity_bought), 2))
+        for it in parsed.items
+    )
 
     desc = (
         f"Type : **{doc_label}** | Magasin détecté : **{store_label}**\n"
@@ -351,7 +354,12 @@ def create_receipt_preview_embed(parsed: ImageParseResultSchema) -> discord.Embe
     for it in parsed.items[:40]:
         qty = f" ({it.unit_quantity})" if it.unit_quantity else ""
         promo = f" — 🏷️ {it.promo_details}" if it.promo_details else ""
-        lines.append(f"• {it.name}{qty} : **{it.price:.2f} €** *[{it.department}]*{promo}")
+        if it.quantity_bought > 1:
+            line_tot = it.line_total if it.line_total > 0 else round(it.price * it.quantity_bought, 2)
+            price_str = f"**{it.price:.2f} € / unité** *(×{it.quantity_bought} → {line_tot:.2f} €)*"
+        else:
+            price_str = f"**{it.price:.2f} €**"
+        lines.append(f"• {it.name}{qty} : {price_str} *[{it.department}]*{promo}")
 
     for i, chunk in enumerate(_chunk_lines(lines)):
         embed.add_field(
@@ -361,7 +369,7 @@ def create_receipt_preview_embed(parsed: ImageParseResultSchema) -> discord.Embe
         )
 
     embed.add_field(name="Total des lignes lues", value=f"**{total:.2f} €**", inline=False)
-    embed.set_footer(text="Cliquez sur le magasin pour enregistrer ces prix en base SQLite.")
+    embed.set_footer(text="Seul le prix UNITAIRE est enregistré en base SQLite. Utilisez ✏️ pour corriger si besoin.")
     return embed
 
 
@@ -546,14 +554,124 @@ class PlanActionView(discord.ui.View):
         )
 
 
-class ReceiptConfirmView(discord.ui.View):
-    """Boutons de validation avant écriture des prix extraits d'une photo."""
+class EditReceiptItemModal(discord.ui.Modal, title="Corriger un article"):
+    def __init__(self, confirm_view: "ReceiptConfirmView", item_index: int):
+        super().__init__()
+        self.confirm_view = confirm_view
+        self.item_index = item_index
+        item = confirm_view.parsed.items[item_index]
 
-    def __init__(self, parsed: ImageParseResultSchema):
+        self.name_input = discord.ui.TextInput(
+            label="Nom du produit",
+            default=item.name[:100],
+            max_length=100,
+        )
+        self.price_input = discord.ui.TextInput(
+            label="Prix unitaire (€) — 0 pour retirer",
+            default=f"{item.price:.2f}",
+            max_length=16,
+        )
+        self.qty_input = discord.ui.TextInput(
+            label="Quantité achetée (ex: 2 si x2)",
+            default=str(max(1, item.quantity_bought)),
+            max_length=6,
+        )
+        self.add_item(self.name_input)
+        self.add_item(self.price_input)
+        self.add_item(self.qty_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_price = str(self.price_input.value or "").strip().replace(",", ".")
+        raw_qty = str(self.qty_input.value or "1").strip()
+        new_name = str(self.name_input.value or "").strip()
+
+        try:
+            new_price = round(float(raw_price), 2)
+        except ValueError:
+            await interaction.response.send_message(
+                "⚠️ Prix invalide (ex. `1.89` ou `0` pour supprimer la ligne).",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            new_qty = max(1, int(raw_qty))
+        except ValueError:
+            await interaction.response.send_message(
+                "⚠️ Quantité achetée invalide (entier ≥ 1).",
+                ephemeral=True,
+            )
+            return
+
+        if self.item_index >= len(self.confirm_view.parsed.items):
+            await interaction.response.send_message(
+                "Cet article a déjà été retiré.",
+                ephemeral=True,
+            )
+            return
+
+        if new_price <= 0:
+            removed = self.confirm_view.parsed.items.pop(self.item_index)
+            feedback = f"🗑️ **{removed.name}** retiré de l'aperçu."
+        else:
+            item = self.confirm_view.parsed.items[self.item_index]
+            if new_name:
+                item.name = new_name
+            item.price = new_price
+            item.quantity_bought = new_qty
+            item.line_total = round(new_price * new_qty, 2)
+            feedback = f"✅ **{item.name}** mis à jour : **{item.price:.2f} € / unité** (×{item.quantity_bought})."
+
+        if self.confirm_view.preview_message is not None:
+            await self.confirm_view.preview_message.edit(
+                embed=create_receipt_preview_embed(self.confirm_view.parsed),
+                view=self.confirm_view,
+            )
+        await interaction.response.send_message(feedback, ephemeral=True)
+
+
+class EditReceiptSelect(discord.ui.Select):
+    def __init__(self, confirm_view: "ReceiptConfirmView"):
+        options = [
+            discord.SelectOption(
+                label=f"{idx + 1}. {it.name} ({it.price:.2f} €)"[:100],
+                value=str(idx),
+            )
+            for idx, it in enumerate(confirm_view.parsed.items[:25])
+        ]
+        super().__init__(placeholder="Choisis l'article à corriger ou retirer...", options=options)
+        self.confirm_view = confirm_view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        idx = int(self.values[0])
+        await interaction.response.send_modal(EditReceiptItemModal(self.confirm_view, idx))
+
+
+class EditReceiptSelectView(discord.ui.View):
+    def __init__(self, confirm_view: "ReceiptConfirmView"):
+        super().__init__(timeout=120)
+        self.add_item(EditReceiptSelect(confirm_view))
+
+
+class ReceiptConfirmView(discord.ui.View):
+    """Boutons de validation/correction avant écriture des prix extraits d'une photo ou d'un PDF."""
+
+    def __init__(
+        self,
+        parsed: ImageParseResultSchema,
+        preview_message: Optional[discord.Message] = None,
+    ):
         super().__init__(timeout=3600)
         self.parsed = parsed
+        self.preview_message = preview_message
 
     async def _save_for_store(self, interaction: discord.Interaction, store: str) -> None:
+        if not self.parsed.items:
+            await interaction.response.send_message(
+                "Aucun article restant à enregistrer.", ephemeral=True
+            )
+            return
+
         db = get_db()
         source = "promo" if self.parsed.doc_type == "promo" else "ticket"
         items_to_save = [
@@ -590,6 +708,19 @@ class ReceiptConfirmView(discord.ui.View):
     @discord.ui.button(label="Enregistrer (Monoprix)", style=discord.ButtonStyle.primary, emoji="✅")
     async def save_monoprix(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._save_for_store(interaction, "monoprix")
+
+    @discord.ui.button(label="Corriger un prix", style=discord.ButtonStyle.secondary, emoji="✏️")
+    async def edit_item_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not self.parsed.items:
+            await interaction.response.send_message(
+                "Aucun article à corriger.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Quel article veux-tu corriger (ou retirer avec prix `0`) ?",
+            view=EditReceiptSelectView(self),
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="Annuler", style=discord.ButtonStyle.danger, emoji="❌")
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -742,40 +873,50 @@ async def on_message(message: discord.Message) -> None:
     if not _is_allowed_channel(message.channel.id):
         return
 
-    # 1. Photo de ticket de caisse ou prospectus promo
-    image_attachments = [
+    # 1. Photo ou PDF de ticket de caisse ou prospectus promo
+    supported_attachments = [
         att for att in message.attachments
         if (att.content_type or "").startswith("image/")
-        or att.filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+        or (att.content_type or "").split(";")[0].strip().lower() == "application/pdf"
+        or att.filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".pdf"))
     ]
-    if image_attachments:
-        att = image_attachments[0]
+    if supported_attachments:
+        att = supported_attachments[0]
+        if att.size > 20 * 1024 * 1024:
+            await message.channel.send("⚠️ Fichier trop volumineux (limite : 20 Mo).")
+            return
         async with message.channel.typing():
             try:
-                image_bytes = await att.read()
-                mime_type = att.content_type or "image/jpeg"
+                file_bytes = await att.read()
+                raw_ct = (att.content_type or "").split(";")[0].strip().lower()
+                if att.filename.lower().endswith(".pdf") or raw_ct == "application/pdf":
+                    mime_type = "application/pdf"
+                else:
+                    mime_type = raw_ct or "image/jpeg"
                 loop = asyncio.get_running_loop()
                 parsed = await loop.run_in_executor(
                     None,
                     get_vision_parser().parse_image,
-                    image_bytes,
+                    file_bytes,
                     mime_type,
                     message.content.strip(),
                 )
                 if parsed.doc_type == "other" or not parsed.items:
                     await message.channel.send(
-                        "📸 Je n'ai détecté aucun prix alimentaire exploitable sur cette image. "
-                        "Envoie une photo nette d'un ticket de caisse ou d'un prospectus promo."
+                        "📄 Je n'ai détecté aucun prix alimentaire exploitable dans ce fichier. "
+                        "Envoie une photo nette ou un PDF d'e-ticket / prospectus promo."
                     )
                     return
-                await message.channel.send(
+                view = ReceiptConfirmView(parsed)
+                preview_msg = await message.channel.send(
                     embed=create_receipt_preview_embed(parsed),
-                    view=ReceiptConfirmView(parsed),
+                    view=view,
                 )
+                view.preview_message = preview_msg
             except Exception as exc:
-                logger.exception("Erreur d'analyse d'image : %s", exc)
+                logger.exception("Erreur d'analyse de fichier : %s", exc)
                 await message.channel.send(
-                    f"⚠️ Impossible d'analyser l'image : `{exc}`"
+                    f"⚠️ Impossible d'analyser le fichier : `{exc}`"
                 )
         return
 
@@ -824,12 +965,12 @@ def _build_help_embed() -> discord.Embed:
         description=(
             "**Utilisation rapide :**\n"
             "• Écris directement tes restes (ex. `Ce week-end j'ai : 1 quiche, des courgettes`)\n"
-            "• **Dépose une photo** de ticket de caisse ou prospectus promo pour enregistrer tes vrais prix\n\n"
+            "• **Dépose une photo ou un PDF** (e-ticket, prospectus promo) pour enregistrer tes vrais prix\n\n"
             "**Commandes Slash :**\n"
             "• `/planning <inventaire> [magasin]` — Génère le planning équilibré + comparateur Leclerc/Monoprix\n"
             "• `/placard voir|ajouter|retirer` — Gère ton placard permanent\n"
             "• `/profil voir|definir` — Matériel, temps max, budget, bannis, villes des magasins, rappel dimanche\n"
-            "• `/prix chercher|ajouter|synchro|stats` — Consulte ou synchronise ta base de prix (Open Prices)\n"
+            "• `/prix chercher|ajouter|supprimer|synchro|stats` — Consulte, corrige ou synchronise ta base de prix (Open Prices)\n"
             "• `/historique` — Tes derniers repas validés et tes favoris\n"
         ),
         color=0x3498DB,
@@ -1071,6 +1212,32 @@ async def prix_ajouter(
     await interaction.response.send_message(
         f"✅ Prix enregistré : **[{STORE_LABELS[magasin]}]** {produit} = **{prix:.2f} €** [🧾 Ticket]"
     )
+
+
+@prix_group.command(name="supprimer", description="Supprime un produit de la base de prix locale")
+@app_commands.describe(
+    produit="Nom exact (ou mot-clé unique) du produit à supprimer",
+    magasin="Limiter la suppression à un seul magasin (optionnel)",
+)
+async def prix_supprimer(
+    interaction: discord.Interaction,
+    produit: str,
+    magasin: Optional[Literal["leclerc", "monoprix"]] = None,
+) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    deleted = get_db().delete_price(produit, store=magasin)
+    if deleted > 0:
+        scope = f" chez **{STORE_LABELS[magasin]}**" if magasin else ""
+        await interaction.response.send_message(
+            f"🗑️ **{deleted} entrée(s)** supprimée(s) pour **{produit}**{scope}."
+        )
+    else:
+        await interaction.response.send_message(
+            f"Aucune correspondance exacte ou unique trouvée pour **{produit}**. "
+            "Utilise `/prix chercher` pour copier le nom exact.",
+            ephemeral=True,
+        )
 
 
 @prix_group.command(name="synchro", description="Synchronise maintenant les prix Open Prices (E.Leclerc & Monoprix)")

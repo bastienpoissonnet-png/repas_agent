@@ -105,6 +105,25 @@ class TestDatabase(unittest.TestCase):
         stats = db.get_price_stats()
         self.assertEqual(stats["total"], 0)
 
+    def test_delete_price(self):
+        db = RepasDB(":memory:")
+        db.upsert_price("Raviolis bolognaise", "leclerc", 1.89, "ticket", "400g")
+        db.upsert_price("Raviolis bolognaise", "monoprix", 2.49, "ticket", "400g")
+        db.upsert_price("Raviolis fromage", "leclerc", 2.10, "ticket", "400g")
+
+        # Ambiguïté ("raviolis" matche 2 produits différents chez Leclerc) -> ne supprime rien
+        self.assertEqual(db.delete_price("raviolis", store="leclerc"), 0)
+        self.assertEqual(db.get_price_stats()["total"], 3)
+
+        # Correspondance exacte limitée à un magasin
+        self.assertEqual(db.delete_price("Raviolis bolognaise", store="leclerc"), 1)
+        self.assertIsNone(db.find_best_price("Raviolis bolognaise", "leclerc"))
+        self.assertIsNotNone(db.find_best_price("Raviolis bolognaise", "monoprix"))
+
+        # Sous-chaîne unique restante ("fromage") -> suppression réussie
+        self.assertEqual(db.delete_price("fromage"), 1)
+        self.assertEqual(db.get_price_stats()["total"], 1)
+
 
 class TestOpenPricesClient(unittest.TestCase):
     def test_infer_department(self):
@@ -219,6 +238,59 @@ class TestVisionParser(unittest.TestCase):
         parser = VisionParser(api_key="", client=None)
         with self.assertRaises(RuntimeError):
             parser.parse_image(b"fake", "image/jpeg")
+
+    def test_parse_multi_quantity_divides_line_total(self):
+        # Simule le bug réel : Gemini a mis 3.78 dans price ET dans line_total malgré quantity_bought=2
+        fake_client = _FakeGeminiClient([{
+            "doc_type": "ticket",
+            "store": "leclerc",
+            "observed_date": "2026-12-28",
+            "promo_expires_at": "",
+            "items": [
+                {
+                    "name": "Raviolis 400g",
+                    "price": 3.78,
+                    "quantity_bought": 2,
+                    "line_total": 3.78,
+                    "unit_quantity": "400g",
+                    "department": "Épicerie salée",
+                    "promo_details": "",
+                }
+            ],
+            "summary": "Ticket avec x2",
+        }])
+        parser = VisionParser(api_key="fake", client=fake_client)
+        res = parser.parse_image(b"fake", "image/jpeg")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(res.items[0].quantity_bought, 2)
+        self.assertAlmostEqual(res.items[0].price, 1.89)
+        self.assertAlmostEqual(res.items[0].line_total, 3.78)
+
+    def test_parse_pdf_document(self):
+        fake_client = _FakeGeminiClient([{
+            "doc_type": "ticket",
+            "store": "monoprix",
+            "observed_date": "2026-12-28",
+            "promo_expires_at": "",
+            "items": [
+                {
+                    "name": "Courgettes",
+                    "price": 2.40,
+                    "quantity_bought": 1,
+                    "line_total": 2.40,
+                    "unit_quantity": "1kg",
+                    "department": "Fruits & Légumes",
+                    "promo_details": "",
+                }
+            ],
+            "summary": "E-ticket PDF",
+        }])
+        parser = VisionParser(api_key="fake", client=fake_client)
+        res = parser.parse_document(b"%PDF-1.4 fake", "application/pdf")
+        self.assertEqual(res.doc_type, "ticket")
+        self.assertEqual(res.store, "monoprix")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(fake_client.calls[0]["contents"][0].inline_data.mime_type, "application/pdf")
 
 
 class TestMealPlannerV2(unittest.TestCase):
@@ -405,6 +477,29 @@ class TestBotFormatting(unittest.TestCase):
         self.assertEqual(len(chunks), 2)
         for ch in chunks:
             self.assertLessEqual(len(ch), 900)
+
+    def test_receipt_preview_multi_quantity(self):
+        parsed = ImageParseResultSchema(
+            doc_type="ticket",
+            store="leclerc",
+            observed_date="2026-12-28",
+            items=[
+                ParsedPriceItemSchema(
+                    name="Raviolis",
+                    price=1.89,
+                    quantity_bought=2,
+                    line_total=3.78,
+                    unit_quantity="400g",
+                    department="Épicerie salée",
+                )
+            ],
+            summary="Ticket avec lot",
+        )
+        embed = bot.create_receipt_preview_embed(parsed)
+        articles_text = embed.fields[0].value
+        self.assertIn("1.89 € / unité", articles_text)
+        self.assertIn("×2", articles_text)
+        self.assertIn("3.78 €", embed.fields[-1].value)
 
 
 if __name__ == "__main__":

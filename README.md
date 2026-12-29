@@ -8,8 +8,8 @@ Assistant d'organisation des repas étudiants et d'optimisation des courses con�
 
 - **Zéro faux catalogue :** l'ancien `monoprix_client.py` (et ses fausses promos en dur) a été supprimé.
 - **Vrais prix E.Leclerc & Monoprix** stockés dans une base **SQLite persistante** (`data/repas.db`, volume Docker nommé `repas_data`) :
-  1. `🧾 Ticket` — **Photos de tickets de caisse** envoyées directement dans Discord (Gemini Vision, aperçu + validation avant sauvegarde).
-  2. `🏷️ Promo` — **Photos de prospectus / étiquettes promos** (avec expiration automatique).
+  1. `🧾 Ticket` — **Photos ou PDF d'e-tickets de caisse** envoyés directement dans Discord (Gemini Vision, gestion auto des `x2`, aperçu + bouton `✏️ Corriger un prix` avant sauvegarde).
+  2. `🏷️ Promo` — **Photos ou PDF de prospectus / étiquettes promos** (avec expiration automatique).
   3. `🌐 Open Prices` — **API publique OpenFoodFacts Open Prices** (magasin local via ta ville si renseignée, sinon repli enseigne France), synchronisée automatiquement chaque semaine.
   4. `~ Estimé` — estimation explicitement marquée quand un produit n'est dans aucune source réelle.
 - **Comparateur 1 magasin par course :** affiche le panier estimé **E.Leclerc vs Monoprix** (avec le nombre de prix réels sur chaque total) et permet de basculer d'un clic.
@@ -46,7 +46,7 @@ Le bot écoute dans le salon configuré (`DISCORD_CHANNEL_ID`).
 
 ### Interactions directes
 - **Message libre** : `Ce week-end j'ai : 1 part de quiche, 4 œufs, des courgettes`
-- **Photo de ticket ou prospectus** : dépose l'image directement dans le salon → aperçu des lignes détectées → clic sur **Enregistrer (E.Leclerc)** ou **Enregistrer (Monoprix)**.
+- **Photo ou PDF de ticket / prospectus** : dépose le fichier (image ou PDF jusqu'à 20 Mo) directement dans le salon → aperçu des lignes détectées (avec prix unitaire recalculé automatiquement sur les `x2`, `2 x 1,89`, `QTE 2`) → bouton `✏️ Corriger un prix` si besoin (ou `0` pour retirer la ligne) → clic sur **Enregistrer (E.Leclerc)** ou **Enregistrer (Monoprix)**.
 
 ### Boutons sur le planning généré
 - `🔄 Changer un jour` — remplace un seul soir (et son tupperware du lendemain) avec motif optionnel et recalcule la liste de courses.
@@ -58,7 +58,7 @@ Le bot écoute dans le salon configuré (`DISCORD_CHANNEL_ID`).
 - `/planning <inventaire> [magasin: auto|leclerc|monoprix]`
 - `/placard voir | ajouter | retirer`
 - `/profil voir | definir` *(matériel, temps max, budget max, bannis, préférences, villes Leclerc/Monoprix, rappel dimanche)*
-- `/prix chercher | ajouter | synchro | stats`
+- `/prix chercher | ajouter | supprimer | synchro | stats`
 - `/historique`
 - `/aide`
 

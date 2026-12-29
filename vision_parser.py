@@ -22,8 +22,21 @@ except ImportError:
 
 class ParsedPriceItemSchema(BaseModel):
     name: str = Field(description="Nom lisible du produit alimentaire en français (abréviations décodées)")
-    price: float = Field(description="Prix unitaire ou promo réellement payé en euros (> 0)")
-    unit_quantity: str = Field(default="", description="Quantité/poids si visible (ex: '500g', '1kg', 'x10')")
+    price: float = Field(
+        description="Prix UNITAIRE d'1 seul article en euros (> 0), PAS le total de ligne si plusieurs unités ont été achetées"
+    )
+    quantity_bought: int = Field(
+        default=1,
+        description="Nombre d'unités achetées sur cette ligne (ex: 2 si 'x2', '2 x 1,89', 'QTE 2', sinon 1)",
+    )
+    line_total: float = Field(
+        default=0.0,
+        description="Montant total affiché en bout de ligne sur le ticket (ex: 3.78 pour 2 x 1.89)",
+    )
+    unit_quantity: str = Field(
+        default="",
+        description="Poids ou contenance d'UNE seule unité (ex: '400g', '1L', 'x10')",
+    )
     department: str = Field(
         default="Épicerie salée",
         description="Rayon : Fruits & Légumes, Boucherie & Volaille, Poissonnerie, Crèmerie & Fromages, Épicerie salée, Surgelés, Autres",
@@ -54,14 +67,21 @@ def _next_sunday_iso(from_date: Optional[date] = None) -> str:
 
 def _build_vision_prompt(hint: str = "") -> str:
     prompt = (
-        "Analyse cette image liée aux courses alimentaires en France.\n"
+        "Analyse ce document (photo ou PDF) lié aux courses alimentaires en France.\n"
         "1. Détermine doc_type :\n"
-        "   - 'ticket' si c'est un ticket de caisse / reçu de courses\n"
+        "   - 'ticket' si c'est un ticket de caisse / e-ticket / reçu de courses\n"
         "   - 'promo' si c'est un prospectus, catalogue ou étiquette de promotion en rayon\n"
         "   - 'other' si ce n'est ni l'un ni l'autre\n"
         "2. Détermine store : 'leclerc' (E.Leclerc / Leclerc Drive), 'monoprix' (Monoprix / Monop'), ou 'unknown'.\n"
         "3. Extrait UNIQUEMENT les produits alimentaires/ingrédients avec un prix > 0 :\n"
         "   - Décode les abréviations de ticket français (ex: 'FILET POUL 500G' -> name='Filets de poulet', unit_quantity='500g').\n"
+        "   - TRÈS IMPORTANT — ACHATS EN MULTIPLE (x2, x3, etc.) : sur les tickets français (Leclerc, Monoprix), "
+        "la quantité achetée apparaît souvent comme '2 x 1,89', '2 * 1,89', 'QTE 2' ou un petit 'x2' sur la ligne juste au-dessus "
+        "ou juste en dessous du libellé du produit. Renseigne toujours :\n"
+        "     * quantity_bought : nombre d'unités achetées (ex: 2)\n"
+        "     * line_total : montant total affiché à droite de la ligne (ex: 3.78)\n"
+        "     * price : prix UNITAIRE d'une seule unité (ex: 1.89)\n"
+        "     * unit_quantity : poids/contenance d'UNE seule unité (ex: '400g', sans confondre un pack de 6 avec quantity_bought)\n"
         "   - IGNORE les sacs plastiques, consignes, sous-totaux, totaux, TVA, moyens de paiement, points fidélité et lignes de remise globale déjà déduites.\n"
         "   - Pour un prospectus promo, renseigne promo_details (ex: '-30%', '2e à -50%', '30% cagnotté').\n"
         "   - Classe department parmi : 'Fruits & Légumes', 'Boucherie & Volaille', 'Poissonnerie', 'Crèmerie & Fromages', 'Épicerie salée', 'Surgelés', 'Autres'.\n"
@@ -140,12 +160,43 @@ class VisionParser:
         else:
             result.promo_expires_at = ""
 
-        result.items = [
-            item for item in result.items
-            if item.name and item.name.strip() and float(item.price or 0.0) > 0
-        ]
+        cleaned_items: List[ParsedPriceItemSchema] = []
         for item in result.items:
-            item.name = item.name.strip()
-            item.price = round(float(item.price), 2)
+            name = (item.name or "").strip()
+            if not name:
+                continue
 
+            qty = max(1, int(item.quantity_bought or 1))
+            item.quantity_bought = qty
+            line_total = round(float(item.line_total or 0.0), 2)
+            unit_price = round(float(item.price or 0.0), 2)
+
+            if qty > 1:
+                if line_total > 0:
+                    expected_unit = round(line_total / qty, 2)
+                    # Si Gemini a recopié le total de ligne dans price ou fait une erreur de division
+                    if (
+                        unit_price <= 0
+                        or abs(unit_price - line_total) <= 0.05
+                        or abs(unit_price * qty - line_total) > 0.05
+                    ):
+                        unit_price = expected_unit
+                    item.line_total = line_total
+                else:
+                    item.line_total = round(unit_price * qty, 2)
+            else:
+                if unit_price <= 0 and line_total > 0:
+                    unit_price = line_total
+                item.line_total = line_total if line_total > 0 else unit_price
+
+            if unit_price <= 0:
+                continue
+
+            item.name = name
+            item.price = unit_price
+            cleaned_items.append(item)
+
+        result.items = cleaned_items
         return result
+
+    parse_document = parse_image
