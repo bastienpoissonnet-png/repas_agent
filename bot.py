@@ -1,11 +1,12 @@
-"""Bot Discord d'organisation des repas étudiants et des courses Monoprix.
+"""Bot Discord MealOps V2 : organisation des repas, vrais prix Leclerc/Monoprix & mémoire SQLite.
 
 Fonctionnalités :
-- Écoute exclusivement dans le salon défini par DISCORD_CHANNEL_ID.
-- Analyse les denrées ramenées du week-end (plats maison et ingrédients).
-- Récupère les promotions Monoprix de la semaine via monoprix_client.py.
-- Construit le planning du Lundi soir au Vendredi midi selon la règle des tupperwares (x2).
-- Génère la liste de courses classée par rayon avec mise en valeur des remises.
+- Écoute hybride dans DISCORD_CHANNEL_ID (messages libres, photos de tickets/prospectus,
+  boutons interactifs sur le planning, et Slash commands).
+- Zéro faux catalogue : prix issus des tickets (Gemini Vision), promos ponctuelles,
+  Open Prices (OpenFoodFacts) ou estimation explicitement marquée '~ Estimé'.
+- Comparateur 1 magasin par course (E.Leclerc vs Monoprix).
+- Tâches 24/7 : rappel le dimanche à 19h (Europe/Paris) + synchro hebdo Open Prices.
 """
 
 from __future__ import annotations
@@ -14,19 +15,22 @@ import asyncio
 import logging
 import os
 import sys
-from typing import List, Optional
+from datetime import datetime, time as dt_time
+from typing import Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo
 
 import discord
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+from database import RepasDB, STORE_LABELS, VALID_STORES
 from meal_planner import MealPlanner, WeeklyPlan
-from monoprix_client import MonoprixClient, get_promotions
+from open_prices_client import OpenPricesClient
+from vision_parser import ImageParseResultSchema, VisionParser
 
-# Chargement des variables d'environnement
 load_dotenv()
 
-# Configuration du logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -40,30 +44,91 @@ DISCORD_CHANNEL_ID_STR = os.getenv("DISCORD_CHANNEL_ID")
 try:
     DISCORD_CHANNEL_ID = int(DISCORD_CHANNEL_ID_STR) if DISCORD_CHANNEL_ID_STR else None
 except ValueError:
-    logger.error("DISCORD_CHANNEL_ID n'est pas un identifiant numérique valide: %s", DISCORD_CHANNEL_ID_STR)
+    logger.error("DISCORD_CHANNEL_ID invalide : %s", DISCORD_CHANNEL_ID_STR)
     DISCORD_CHANNEL_ID = None
 
-# Configuration des intents Discord (Message Content requis pour lire !planning)
+PARIS_TZ = ZoneInfo("Europe/Paris")
+
+SOURCE_BADGES: Dict[str, str] = {
+    "ticket": "🧾 Ticket",
+    "promo": "🏷️ Promo",
+    "open_prices": "🌐 Open Prices",
+    "estimated": "~ Estimé",
+}
+
+DAY_COLORS: Dict[str, int] = {
+    "lundi": 0x3498DB,
+    "mardi": 0x9B59B6,
+    "mercredi": 0xE67E22,
+    "jeudi": 0xE74C3C,
+}
+
+DEPT_ICONS: Dict[str, str] = {
+    "Fruits & Légumes": "🥦",
+    "Boucherie & Volaille": "🍗",
+    "Poissonnerie": "🐟",
+    "Crèmerie & Fromages": "🧀",
+    "Épicerie salée": "🍝",
+    "Surgelés": "🧊",
+}
+
+_FREEFORM_TRIGGERS = (
+    "ce week-end",
+    "ce weekend",
+    "j'ai",
+    "j’ai",
+    "il me reste",
+    "cette semaine",
+    "planning",
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+)
+
+# Instances initialisées à la demande (évite de créer un fichier SQLite à l'import)
+_db: Optional[RepasDB] = None
+_vision_parser: Optional[VisionParser] = None
+_open_prices: Optional[OpenPricesClient] = None
+_last_reminder_message_id: Optional[int] = None
+
+
+def get_db() -> RepasDB:
+    global _db
+    if _db is None:
+        _db = RepasDB()
+    return _db
+
+
+def get_vision_parser() -> VisionParser:
+    global _vision_parser
+    if _vision_parser is None:
+        _vision_parser = VisionParser()
+    return _vision_parser
+
+
+def get_open_prices_client() -> OpenPricesClient:
+    global _open_prices
+    if _open_prices is None:
+        _open_prices = OpenPricesClient()
+    return _open_prices
+
+
 intents = discord.Intents.default()
 intents.message_content = True
-
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 
-DAY_COLORS = {
-    "lundi": 0x3498DB,      # Bleu
-    "mardi": 0x9B59B6,      # Violet
-    "mercredi": 0xE67E22,   # Orange
-    "jeudi": 0xE74C3C,      # Rouge
-}
-
+# =====================================================================
+# Utilitaires de mise en forme Discord
+# =====================================================================
 
 def _chunk_lines(lines: List[str], limit: int = 1000) -> List[str]:
-    """Regroupe des lignes en blocs de texte ≤ limit caractères (limite Discord : 1024 par champ d'embed)."""
+    """Regroupe des lignes en blocs ≤ limit caractères (limite Discord : 1024)."""
     chunks: List[str] = []
     current = ""
     for line in lines:
-        line = line[:limit]  # une seule ligne ne doit jamais dépasser la limite
+        line = line[:limit]
         candidate = f"{current}\n{line}" if current else line
         if len(candidate) > limit and current:
             chunks.append(current)
@@ -75,359 +140,1038 @@ def _chunk_lines(lines: List[str], limit: int = 1000) -> List[str]:
     return chunks or ["—"]
 
 
-def create_daily_embeds(plan: WeeklyPlan) -> List[discord.Embed]:
-    """Génère une liste d'Embeds distincts, un pour chaque duo (Dîner soir & Déjeuner lendemain)."""
-    embeds: List[discord.Embed] = []
-    slots_by_day = {slot.day: slot for slot in plan.schedule}
+def _format_source_badge(source: str, promo_details: str = "") -> str:
+    badge = SOURCE_BADGES.get(source, "~ Estimé")
+    if source == "promo" and promo_details:
+        return f"{badge} ({promo_details})"
+    return badge
 
-    # Liste ordonnée de tous les créneaux possibles
+
+def _dept_icon(dept: str) -> str:
+    for key, icon in DEPT_ICONS.items():
+        if key.lower() in dept.lower() or dept.lower() in key.lower():
+            return icon
+    return "📦"
+
+
+def _is_allowed_channel(channel_id: Optional[int]) -> bool:
+    if not DISCORD_CHANNEL_ID:
+        return True
+    return channel_id == DISCORD_CHANNEL_ID
+
+
+async def _ensure_channel_interaction(interaction: discord.Interaction) -> bool:
+    if _is_allowed_channel(interaction.channel_id):
+        return True
+    await interaction.response.send_message(
+        f"Ce bot s'utilise uniquement dans <#{DISCORD_CHANNEL_ID}>.",
+        ephemeral=True,
+    )
+    return False
+
+
+# =====================================================================
+# Générateurs d'Embeds
+# =====================================================================
+
+def create_intro_embed(plan: WeeklyPlan) -> discord.Embed:
+    store_label = STORE_LABELS.get(plan.selected_store, plan.selected_store)
+    desc_lines = [
+        f"Période : **{plan.start_day} ➔ Vendredi midi**",
+        f"Magasin sélectionné : **{store_label}** *(estimation panier : ~{plan.total_estimated_price:.2f} €)*",
+    ]
+    if plan.weekend_items_used:
+        items_str = ", ".join(f"`{w}`" for w in plan.weekend_items_used)
+        desc_lines.append(f"🏠 **Restes / denrées intégrés :** {items_str}")
+
+    color = 0xF39C12 if plan.used_fallback else 0xE60012
+    embed = discord.Embed(
+        title="🍱 Votre Planning de Repas (Tupperware ×2)",
+        description="\n".join(desc_lines),
+        color=color,
+    )
+    if plan.used_fallback:
+        reason = plan.fallback_reason or "Gemini indisponible"
+        embed.add_field(
+            name="⚠️ Mode secours local activé",
+            value=(
+                f"Ce planning a été généré sans l'IA Gemini (`{reason}`). "
+                "Les recettes viennent du catalogue local équilibré."
+            ),
+            inline=False,
+        )
+    return embed
+
+
+def create_daily_embed_for_pair(plan: WeeklyPlan, dinner_day: str, lunch_day: str) -> Optional[discord.Embed]:
+    slots_by_day = {slot.day: slot for slot in plan.schedule}
+    dinner_slot = slots_by_day.get(dinner_day)
+    lunch_slot = slots_by_day.get(lunch_day)
+    if not dinner_slot or not lunch_slot:
+        return None
+
+    day_name = dinner_day.split()[0].lower()
+    embed = discord.Embed(
+        title=f"🗓️ {dinner_day.split()[0]} soir & {lunch_day.split()[0]} midi",
+        color=DAY_COLORS.get(day_name, 0x3498DB),
+    )
+
+    dinner_icon = "🍳" if dinner_slot.is_cooked else "♨️"
+    dinner_prep = f"⏱️ ~{dinner_slot.prep_time_min} min" if dinner_slot.prep_time_min else "Prêt à réchauffer"
+    dinner_utensils = f" | 🍳 {dinner_slot.utensils}" if dinner_slot.utensils else ""
+    dinner_cost = f" | 💶 ~{dinner_slot.cost_per_portion:.2f} €/repas" if dinner_slot.cost_per_portion else ""
+    balance_line = f"\n🥗 *{dinner_slot.balanced_summary}*" if dinner_slot.balanced_summary else ""
+    dinner_info = (
+        f"**{dinner_slot.dish_title}**\n"
+        f"*{dinner_prep}{dinner_utensils}{dinner_cost}*{balance_line}\n"
+        f"↳ {dinner_slot.notes}"
+    )
+    embed.add_field(name=f"{dinner_icon} Dîner ({dinner_day})", value=dinner_info[:1024], inline=False)
+
+    if dinner_slot.ingredients:
+        for i, chunk in enumerate(_chunk_lines([f"• {ing}" for ing in dinner_slot.ingredients])):
+            embed.add_field(
+                name="🧺 Ingrédients (2 portions)" if i == 0 else "🧺 Ingrédients (suite)",
+                value=chunk,
+                inline=False,
+            )
+    if dinner_slot.steps:
+        numbered = [f"**{n}.** {step}" for n, step in enumerate(dinner_slot.steps, start=1)]
+        for i, chunk in enumerate(_chunk_lines(numbered)):
+            embed.add_field(
+                name="👨‍🍳 Recette pas à pas" if i == 0 else "👨‍🍳 Recette (suite)",
+                value=chunk,
+                inline=False,
+            )
+
+    lunch_info = f"**{lunch_slot.dish_title}**\n↳ *{lunch_slot.notes}*"
+    embed.add_field(name=f"🥡 Déjeuner ({lunch_day})", value=lunch_info[:1024], inline=False)
+    embed.set_footer(text="Règle Tupperware ×2 : 1 dîner = 1 repas soir + 1 midi (0 min cuisine)")
+    return embed
+
+
+def create_daily_embeds(plan: WeeklyPlan) -> List[discord.Embed]:
     days_order = [
         ("Lundi soir", "Mardi midi"),
         ("Mardi soir", "Mercredi midi"),
         ("Mercredi soir", "Jeudi midi"),
         ("Jeudi soir", "Vendredi midi"),
     ]
-
+    embeds: List[discord.Embed] = []
     for dinner_day, lunch_day in days_order:
-        dinner_slot = slots_by_day.get(dinner_day)
-        lunch_slot = slots_by_day.get(lunch_day)
-
-        if not dinner_slot or not lunch_slot:
-            continue
-
-        day_name = dinner_day.split()[0].lower()
-        color = DAY_COLORS.get(day_name, 0x3498DB)
-
-        embed = discord.Embed(
-            title=f"🗓️ {dinner_day.split()[0]} soir & {lunch_day.split()[0]} midi",
-            color=color,
-        )
-
-        # Dîner
-        dinner_icon = "🍳" if dinner_slot.is_cooked else "♨️"
-        dinner_prep = f"⏱️ ~{dinner_slot.prep_time_min} min" if dinner_slot.prep_time_min else "Prêt à réchauffer"
-        dinner_utensils = f" | 🍳 {dinner_slot.utensils}" if dinner_slot.utensils else ""
-        dinner_cost = f" | 💶 ~{dinner_slot.cost_per_portion:.2f} €/repas" if dinner_slot.cost_per_portion else ""
-        dinner_info = (
-            f"**{dinner_slot.dish_title}**\n"
-            f"*{dinner_prep}{dinner_utensils}{dinner_cost}*\n"
-            f"↳ {dinner_slot.notes}"
-        )
-        embed.add_field(name=f"{dinner_icon} Dîner ({dinner_day})", value=dinner_info, inline=False)
-
-        # Recette détaillée : ce qu'il faut + comment le cuisiner
-        if dinner_slot.ingredients:
-            for i, chunk in enumerate(_chunk_lines([f"• {ing}" for ing in dinner_slot.ingredients])):
-                embed.add_field(
-                    name="🧺 Ingrédients (pour 2 portions)" if i == 0 else "🧺 Ingrédients (suite)",
-                    value=chunk,
-                    inline=False,
-                )
-        if dinner_slot.steps:
-            numbered = [f"**{n}.** {step}" for n, step in enumerate(dinner_slot.steps, start=1)]
-            for i, chunk in enumerate(_chunk_lines(numbered)):
-                embed.add_field(
-                    name="👨‍🍳 Recette pas à pas" if i == 0 else "👨‍🍳 Recette (suite)",
-                    value=chunk,
-                    inline=False,
-                )
-
-        # Déjeuner Tupperware
-        lunch_info = (
-            f"**{lunch_slot.dish_title}**\n"
-            f"↳ *{lunch_slot.notes}*"
-        )
-        embed.add_field(name=f"🥡 Déjeuner ({lunch_day})", value=lunch_info, inline=False)
-
-        embed.set_footer(text="Règle Tupperware x2 : double portion le soir = 0 min de cuisine le midi")
-        embeds.append(embed)
-
+        emb = create_daily_embed_for_pair(plan, dinner_day, lunch_day)
+        if emb is not None:
+            embeds.append(emb)
     return embeds
 
 
-def create_menu_embed(plan: WeeklyPlan) -> discord.Embed:
-    """Embed de synthèse pour rétro-compatibilité."""
-    embed = discord.Embed(
-        title="🍱 Planning des Repas",
-        description=(
-            f"Planning dynamique : **{plan.start_day} ➔ Vendredi midi**\n"
-            "🔹 **Règle d'or :** Chaque dîner préparé compte 2 portions pour le tupperware du lendemain.\n"
-            "🔹 **Anti-gaspillage :** Priorité absolue aux plats du week-end !"
-        ),
-        color=0xE60012,
+def create_shopping_embed(plan: WeeklyPlan, store: Optional[str] = None) -> discord.Embed:
+    active_store = store if store in VALID_STORES else plan.selected_store
+    if active_store not in VALID_STORES:
+        active_store = "leclerc"
+    store_label = STORE_LABELS[active_store]
+    comp = plan.comparison
+
+    rec_label = STORE_LABELS.get(comp.recommended_store, comp.recommended_store)
+    comp_line = (
+        f"🏪 **E.Leclerc :** ~{comp.leclerc_total:.2f} € "
+        f"({comp.leclerc_real_count}/{comp.total_items} prix réels)  |  "
+        f"**Monoprix :** ~{comp.monoprix_total:.2f} € "
+        f"({comp.monoprix_real_count}/{comp.total_items} prix réels)"
     )
-    if plan.weekend_items_used:
-        embed.add_field(
-            name="🏠 Restes du week-end intégrés",
-            value="• " + "\n• ".join(plan.weekend_items_used),
-            inline=False,
-        )
-    return embed
+    active_total = comp.monoprix_total if active_store == "monoprix" else comp.leclerc_total
 
-
-def create_shopping_embed(plan: WeeklyPlan) -> discord.Embed:
-    """Crée l'Embed Discord pour la liste de courses Monoprix par rayon."""
     embed = discord.Embed(
-        title="🛒 Liste de Courses Optimisée Monoprix",
+        title=f"🛒 Liste de Courses — {store_label}",
         description=(
-            f"**Période : {plan.start_day} ➔ Vendredi midi** (Offres Nationales Monoprix)\n"
-            "Cette liste ne contient **que les ingrédients manquants** pour vos recettes.\n"
-            "🌾 *Riz et Pâtes sont déjà dans vos placards (0 € à acheter) !*"
+            f"{comp_line}\n"
+            f"📌 Magasin le moins cher estimé : **{rec_label}** — Vue affichée : **{store_label}** (~{active_total:.2f} €)"
         ),
-        color=0x2ECC71,  # Vert économique
+        color=0x2ECC71 if active_store == comp.recommended_store else 0x3498DB,
     )
 
     if plan.pantry_staples_used:
+        pantry_text = "• " + "\n• ".join(plan.pantry_staples_used)
         embed.add_field(
-            name="🌾 Base Placard (Déjà chez vous)",
-            value="• " + "\n• ".join(plan.pantry_staples_used) + "\n*(Non ajoutés au panier Monoprix)*",
+            name="🌾 Déjà dans votre placard (non ajoutés)",
+            value=pantry_text[:1024],
             inline=False,
         )
 
     if not plan.shopping_list:
         embed.add_field(
             name="🎉 Rien à acheter !",
-            value="Vos réserves et les denrées rapportées de chez vos parents couvrent tout !",
+            value="Votre placard et les restes du week-end couvrent tout.",
             inline=False,
         )
         return embed
 
-    # Regroupement des articles par rayon
-    by_department: dict[str, list[str]] = {}
-    promo_count = 0
-
+    by_dept: Dict[str, List[str]] = {}
     for item in plan.shopping_list:
         dept = item.department or "Autres"
-        if dept not in by_department:
-            by_department[dept] = []
+        price, source, promo_details = item.price_for(active_store)
+        badge = _format_source_badge(source, promo_details)
+        qty_str = f" *({item.quantity})*" if item.quantity else ""
+        line = f"• {item.name}{qty_str} — **{price:.2f} €** [{badge}]"
+        by_dept.setdefault(dept, []).append(line)
 
-        promo_badge = ""
-        if item.on_promo:
-            promo_count += 1
-            price_str = f" ({item.base_price:.2f} €)" if item.base_price > 0 else ""
-            promo_badge = f" — **[🏷️ {item.promo_details}{price_str}]**"
+    for dept, lines in by_dept.items():
+        for i, chunk in enumerate(_chunk_lines(lines)):
+            embed.add_field(
+                name=f"{_dept_icon(dept)} {dept}" if i == 0 else f"{_dept_icon(dept)} {dept} (suite)",
+                value=chunk,
+                inline=False,
+            )
 
-        qty_str = f" *(besoin : {item.quantity})*" if item.quantity else ""
-        by_department[dept].append(f"• {item.name}{qty_str}{promo_badge}")
+    embed.set_footer(text="Sources : 🧾 Ticket | 🏷️ Promo | 🌐 Open Prices | ~ Estimé")
+    return embed
 
-    for dept, items in by_department.items():
-        dept_icon = "📦"
-        if "Fruits" in dept or "Légumes" in dept:
-            dept_icon = "🥦"
-        elif "Boucherie" in dept or "Volaille" in dept:
-            dept_icon = "🍗"
-        elif "Poisson" in dept:
-            dept_icon = "🐟"
-        elif "Crèmerie" in dept or "Fromage" in dept:
-            dept_icon = "🧀"
-        elif "Épicerie" in dept:
-            dept_icon = "🍝"
 
+def create_receipt_preview_embed(parsed: ImageParseResultSchema) -> discord.Embed:
+    doc_label = "Ticket de caisse" if parsed.doc_type == "ticket" else "Prospectus / Promo"
+    store_label = STORE_LABELS.get(parsed.store, "Magasin non détecté")
+    total = sum(it.price for it in parsed.items)
+
+    desc = (
+        f"Type : **{doc_label}** | Magasin détecté : **{store_label}**\n"
+        f"Date : **{parsed.observed_date}**"
+    )
+    if parsed.doc_type == "promo" and parsed.promo_expires_at:
+        desc += f" *(expire le {parsed.promo_expires_at})*"
+    if parsed.summary:
+        desc += f"\n*{parsed.summary}*"
+
+    embed = discord.Embed(
+        title=f"📸 Aperçu — {doc_label} ({len(parsed.items)} articles)",
+        description=desc,
+        color=0xF1C40F,
+    )
+
+    lines = []
+    for it in parsed.items[:40]:
+        qty = f" ({it.unit_quantity})" if it.unit_quantity else ""
+        promo = f" — 🏷️ {it.promo_details}" if it.promo_details else ""
+        lines.append(f"• {it.name}{qty} : **{it.price:.2f} €** *[{it.department}]*{promo}")
+
+    for i, chunk in enumerate(_chunk_lines(lines)):
         embed.add_field(
-            name=f"{dept_icon} Rayon : {dept}",
-            value="\n".join(items),
+            name="Articles détectés" if i == 0 else "Articles (suite)",
+            value=chunk,
             inline=False,
         )
 
-    summary_text = (
-        f"🏷️ **{promo_count} promotions Monoprix** appliquées sur ce panier.\n"
-        f"💰 **Budget estimé :** ~{plan.total_estimated_price:.2f} € (avant remises)\n"
-        "💡 *Conseil : Pensez à présenter votre carte de fidélité M' Monoprix en caisse.*"
-    )
-    embed.add_field(name="📊 Bilan Budget & Économies", value=summary_text, inline=False)
-
+    embed.add_field(name="Total des lignes lues", value=f"**{total:.2f} €**", inline=False)
+    embed.set_footer(text="Cliquez sur le magasin pour enregistrer ces prix en base SQLite.")
     return embed
 
+
+# =====================================================================
+# Vues interactives (boutons, sélecteurs, modals)
+# =====================================================================
+
+class SwapReasonModal(discord.ui.Modal, title="Changer un jour"):
+    reason_input = discord.ui.TextInput(
+        label="Contrainte ou envie (optionnel)",
+        placeholder="Ex : sans poisson, végétarien, envie de pâtes...",
+        required=False,
+        max_length=150,
+    )
+
+    def __init__(self, plan_view: "PlanActionView", dinner_day: str):
+        super().__init__()
+        self.plan_view = plan_view
+        self.dinner_day = dinner_day
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        reason = str(self.reason_input.value or "").strip()
+        try:
+            await self.plan_view.apply_swap(self.dinner_day, reason)
+            await interaction.followup.send(
+                f"✅ Le planning de **{self.dinner_day}** et la liste de courses ont été mis à jour.",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            logger.exception("Erreur lors du swap de %s : %s", self.dinner_day, exc)
+            await interaction.followup.send(
+                f"⚠️ Impossible de changer ce jour : `{exc}`",
+                ephemeral=True,
+            )
+
+
+class SwapDaySelect(discord.ui.Select):
+    def __init__(self, plan_view: "PlanActionView", dinner_days: List[str]):
+        options = [discord.SelectOption(label=d, value=d) for d in dinner_days[:25]]
+        super().__init__(placeholder="Choisis le soir à remplacer...", options=options)
+        self.plan_view = plan_view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        chosen_day = self.values[0]
+        await interaction.response.send_modal(SwapReasonModal(self.plan_view, chosen_day))
+
+
+class SwapDayView(discord.ui.View):
+    def __init__(self, plan_view: "PlanActionView", dinner_days: List[str]):
+        super().__init__(timeout=120)
+        self.add_item(SwapDaySelect(plan_view, dinner_days))
+
+
+class FavoriteSelect(discord.ui.Select):
+    def __init__(self, dish_titles: List[str]):
+        options = [
+            discord.SelectOption(label=t[:95], value=t[:95])
+            for t in dish_titles[:25]
+        ]
+        super().__init__(placeholder="Choisis un plat à ajouter/retirer des favoris...", options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        dish = self.values[0]
+        is_fav = get_db().toggle_favorite(dish)
+        msg = f"⭐ **{dish}** ajouté aux favoris !" if is_fav else f"Favori retiré pour **{dish}**."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class FavoriteView(discord.ui.View):
+    def __init__(self, dish_titles: List[str]):
+        super().__init__(timeout=120)
+        self.add_item(FavoriteSelect(dish_titles))
+
+
+class PlanActionView(discord.ui.View):
+    """Boutons interactifs attachés au message de liste de courses."""
+
+    def __init__(
+        self,
+        plan: WeeklyPlan,
+        day_messages: Dict[str, discord.Message],
+        shopping_message: Optional[discord.Message] = None,
+    ):
+        super().__init__(timeout=86400)
+        self.plan = plan
+        self.day_messages = day_messages
+        self.shopping_message = shopping_message
+        self._update_store_button()
+
+    def _other_store(self) -> str:
+        return "monoprix" if self.plan.selected_store == "leclerc" else "leclerc"
+
+    def _update_store_button(self) -> None:
+        other = self._other_store()
+        self.toggle_store_btn.label = f"Voir {STORE_LABELS[other]}"
+
+    async def apply_swap(self, dinner_day: str, reason: str) -> None:
+        loop = asyncio.get_running_loop()
+        planner = MealPlanner(db=get_db())
+        updated = await loop.run_in_executor(None, planner.swap_day, self.plan, dinner_day, reason)
+        self.plan = updated
+
+        # Mettre à jour uniquement l'embed du jour remplacé
+        target_msg = self.day_messages.get(dinner_day)
+        if target_msg is not None:
+            pair_map = {
+                "Lundi soir": "Mardi midi",
+                "Mardi soir": "Mercredi midi",
+                "Mercredi soir": "Jeudi midi",
+                "Jeudi soir": "Vendredi midi",
+            }
+            lunch_day = pair_map.get(dinner_day, "")
+            new_day_embed = create_daily_embed_for_pair(self.plan, dinner_day, lunch_day)
+            if new_day_embed is not None:
+                await target_msg.edit(embed=new_day_embed)
+
+        # Mettre à jour l'embed des courses
+        if self.shopping_message is not None:
+            self._update_store_button()
+            await self.shopping_message.edit(
+                embed=create_shopping_embed(self.plan),
+                view=self,
+            )
+
+    @discord.ui.button(label="Changer un jour", style=discord.ButtonStyle.primary, emoji="🔄")
+    async def swap_day_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        cooked_days = [s.day for s in self.plan.schedule if s.is_cooked]
+        if not cooked_days:
+            await interaction.response.send_message(
+                "Aucun dîner cuisiné à remplacer dans ce planning.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Quel soir veux-tu modifier ?",
+            view=SwapDayView(self, cooked_days),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Voir Monoprix", style=discord.ButtonStyle.secondary, emoji="🏪")
+    async def toggle_store_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        new_store = self._other_store()
+        self.plan.sync_total_for_store(new_store)
+        self._update_store_button()
+        await interaction.response.edit_message(
+            embed=create_shopping_embed(self.plan, store=new_store),
+            view=self,
+        )
+
+    @discord.ui.button(label="Valider le planning", style=discord.ButtonStyle.success, emoji="✅")
+    async def validate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        db = get_db()
+        saved = 0
+        for slot in self.plan.schedule:
+            if slot.is_cooked:
+                db.add_meal_history(
+                    dish_title=slot.dish_title,
+                    day_label=slot.day,
+                    cost_per_portion=slot.cost_per_portion,
+                    ingredients=slot.ingredients,
+                    steps=slot.steps,
+                )
+                saved += 1
+        button.disabled = True
+        button.label = "Validé"
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(
+            f"✅ **{saved} repas** enregistrés dans l'historique (évités pendant 3 semaines).",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Favori", style=discord.ButtonStyle.secondary, emoji="⭐")
+    async def favorite_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        dishes = [s.dish_title for s in self.plan.schedule if s.is_cooked]
+        if not dishes:
+            await interaction.response.send_message("Aucun plat à mettre en favori.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Quel plat veux-tu marquer en favori ?",
+            view=FavoriteView(dishes),
+            ephemeral=True,
+        )
+
+
+class ReceiptConfirmView(discord.ui.View):
+    """Boutons de validation avant écriture des prix extraits d'une photo."""
+
+    def __init__(self, parsed: ImageParseResultSchema):
+        super().__init__(timeout=3600)
+        self.parsed = parsed
+
+    async def _save_for_store(self, interaction: discord.Interaction, store: str) -> None:
+        db = get_db()
+        source = "promo" if self.parsed.doc_type == "promo" else "ticket"
+        items_to_save = [
+            {
+                "display_name": it.name,
+                "store": store,
+                "price": it.price,
+                "unit_quantity": it.unit_quantity,
+                "department": it.department,
+                "source": source,
+                "promo_details": it.promo_details,
+                "observed_at": self.parsed.observed_date,
+                "expires_at": self.parsed.promo_expires_at or None,
+            }
+            for it in self.parsed.items
+        ]
+        count = db.upsert_prices_bulk(items_to_save)
+
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+        store_label = STORE_LABELS[store]
+        kind_label = "promotions" if source == "promo" else "prix ticket"
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else discord.Embed()
+        embed.color = 0x2ECC71
+        embed.title = f"✅ Enregistré — {count} {kind_label} ({store_label})"
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Enregistrer (E.Leclerc)", style=discord.ButtonStyle.success, emoji="✅")
+    async def save_leclerc(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._save_for_store(interaction, "leclerc")
+
+    @discord.ui.button(label="Enregistrer (Monoprix)", style=discord.ButtonStyle.primary, emoji="✅")
+    async def save_monoprix(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._save_for_store(interaction, "monoprix")
+
+    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.danger, emoji="❌")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else discord.Embed()
+        embed.color = 0x95A5A6
+        embed.title = "❌ Import annulé (aucun prix enregistré)"
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+# =====================================================================
+# Logique de génération et envoi du planning
+# =====================================================================
 
 async def generate_and_send_plan(
     channel: discord.abc.Messageable,
     user_inventory_text: str,
-):
-    """Génère le planning dynamique et envoie des messages séparés et aérés."""
+    store_override: Optional[str] = None,
+) -> WeeklyPlan:
     loop = asyncio.get_running_loop()
-    client = MonoprixClient()
-    promotions = await loop.run_in_executor(None, client.get_promotions)
-
-    planner = MealPlanner(promotions=promotions)
-    plan = await loop.run_in_executor(None, planner.build_plan, user_inventory_text)
-
-    # 1. Message d'en-tête informatif
-    intro_desc = f"Planning optimisé calculé pour : **{plan.start_day} ➔ Vendredi midi**."
-    if plan.weekend_items_used:
-        intro_desc += "\n🏠 **Plats/ingrédients du week-end intégrés :** " + ", ".join(f"`{w}`" for w in plan.weekend_items_used)
-
-    intro_embed = discord.Embed(
-        title="🍱 Votre Organisation des Repas (Express < 15 min, ~4 € max / repas)",
-        description=intro_desc,
-        color=0xE60012,
+    planner = MealPlanner(db=get_db())
+    plan = await loop.run_in_executor(
+        None,
+        lambda: planner.build_plan(user_inventory_text, store_override=store_override),
     )
-    await channel.send(embed=intro_embed)
 
-    # 2. Envoi d'un Embed distinct par jour restant (affichage aéré et lisible)
-    daily_embeds = create_daily_embeds(plan)
-    for daily_embed in daily_embeds:
-        await channel.send(embed=daily_embed)
+    await channel.send(embed=create_intro_embed(plan))
 
-    # 3. Envoi d'un message séparé pour la liste de courses Monoprix par rayon
-    shopping_embed = create_shopping_embed(plan)
-    await channel.send(embed=shopping_embed)
+    day_messages: Dict[str, discord.Message] = {}
+    days_order = [
+        ("Lundi soir", "Mardi midi"),
+        ("Mardi soir", "Mercredi midi"),
+        ("Mercredi soir", "Jeudi midi"),
+        ("Jeudi soir", "Vendredi midi"),
+    ]
+    for dinner_day, lunch_day in days_order:
+        emb = create_daily_embed_for_pair(plan, dinner_day, lunch_day)
+        if emb is not None:
+            msg = await channel.send(embed=emb)
+            day_messages[dinner_day] = msg
 
+    view = PlanActionView(plan=plan, day_messages=day_messages)
+    shopping_msg = await channel.send(embed=create_shopping_embed(plan), view=view)
+    view.shopping_message = shopping_msg
+    return plan
+
+
+# =====================================================================
+# Tâches planifiées 24/7
+# =====================================================================
+
+@tasks.loop(time=dt_time(hour=19, minute=0, tzinfo=PARIS_TZ))
+async def sunday_reminder_loop() -> None:
+    global _last_reminder_message_id
+    now = datetime.now(PARIS_TZ)
+    if now.weekday() != 6:  # 6 = dimanche
+        return
+    if get_db().get_profile().get("weekly_reminder_enabled", "true").lower() != "true":
+        return
+    if not DISCORD_CHANNEL_ID:
+        return
+
+    channel = bot.get_channel(DISCORD_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(DISCORD_CHANNEL_ID)
+        except Exception as exc:
+            logger.warning("Rappel dominical impossible (salon inaccessible) : %s", exc)
+            return
+
+    embed = discord.Embed(
+        title="📅 Check-in de la semaine !",
+        description=(
+            "Qu'est-ce que tu ramènes du week-end (plats déjà prêts, légumes, viande...) ?\n"
+            "Réponds directement à ce message ou utilise `/planning` — "
+            "je prépare tes repas équilibrés (Tupperware ×2) et compare **E.Leclerc vs Monoprix**."
+        ),
+        color=0x3498DB,
+    )
+    msg = await channel.send(embed=embed)
+    _last_reminder_message_id = msg.id
+    logger.info("Rappel dominical envoyé (message ID %s).", msg.id)
+
+
+@sunday_reminder_loop.before_loop
+async def _before_sunday_reminder() -> None:
+    await bot.wait_until_ready()
+
+
+@tasks.loop(hours=168)
+async def open_prices_sync_loop() -> None:
+    loop = asyncio.get_running_loop()
+    try:
+        summary = await loop.run_in_executor(None, get_open_prices_client().sync_all_stores, get_db())
+        logger.info("Synchro hebdo Open Prices terminée : %s", summary)
+    except Exception as exc:
+        logger.warning("Erreur synchro hebdo Open Prices : %s", exc)
+
+
+@open_prices_sync_loop.before_loop
+async def _before_open_prices_sync() -> None:
+    await bot.wait_until_ready()
+
+
+# =====================================================================
+# Événements Discord
+# =====================================================================
 
 @bot.event
-async def on_ready():
-    """Déclenché lorsque le bot est connecté à Discord."""
+async def on_ready() -> None:
     logger.info("Bot connecté en tant que %s (ID: %s)", bot.user.name, bot.user.id)
-    if DISCORD_CHANNEL_ID:
-        logger.info("Écoute restreinte au salon ID: %d", DISCORD_CHANNEL_ID)
-    else:
-        logger.warning("ATTENTION: DISCORD_CHANNEL_ID n'est pas configuré. Le bot ne traitera aucun message.")
+
+    # Synchro immédiate des Slash commands sur le serveur du salon configuré
+    try:
+        if DISCORD_CHANNEL_ID:
+            channel = bot.get_channel(DISCORD_CHANNEL_ID) or await bot.fetch_channel(DISCORD_CHANNEL_ID)
+            guild = getattr(channel, "guild", None)
+            if guild is not None:
+                bot.tree.copy_global_to(guild=guild)
+                synced = await bot.tree.sync(guild=guild)
+                logger.info("%d commandes Slash synchronisées sur le serveur '%s'.", len(synced), guild.name)
+            else:
+                synced = await bot.tree.sync()
+                logger.info("%d commandes Slash synchronisées globalement.", len(synced))
+        else:
+            synced = await bot.tree.sync()
+            logger.info("%d commandes Slash synchronisées globalement.", len(synced))
+    except Exception as exc:
+        logger.warning("Échec de synchronisation des commandes Slash : %s", exc)
+
+    if not sunday_reminder_loop.is_running():
+        sunday_reminder_loop.start()
+    if not open_prices_sync_loop.is_running():
+        open_prices_sync_loop.start()
 
     await bot.change_presence(
         activity=discord.Activity(
             type=discord.ActivityType.watching,
-            name="les promos Monoprix 🛒 | !planning",
+            name="Leclerc & Monoprix 🛒 | /planning",
         )
     )
 
 
 @bot.event
-async def on_message(message: discord.Message):
-    """Filtre les messages par salon et traite les demandes d'organisation."""
-    # Ignorer les messages émis par des bots (y compris lui-même)
+async def on_message(message: discord.Message) -> None:
     if message.author.bot:
         return
+    if not _is_allowed_channel(message.channel.id):
+        return
 
-    # Vérification stricte du canal Discord
-    if DISCORD_CHANNEL_ID and message.channel.id != DISCORD_CHANNEL_ID:
+    # 1. Photo de ticket de caisse ou prospectus promo
+    image_attachments = [
+        att for att in message.attachments
+        if (att.content_type or "").startswith("image/")
+        or att.filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+    ]
+    if image_attachments:
+        att = image_attachments[0]
+        async with message.channel.typing():
+            try:
+                image_bytes = await att.read()
+                mime_type = att.content_type or "image/jpeg"
+                loop = asyncio.get_running_loop()
+                parsed = await loop.run_in_executor(
+                    None,
+                    get_vision_parser().parse_image,
+                    image_bytes,
+                    mime_type,
+                    message.content.strip(),
+                )
+                if parsed.doc_type == "other" or not parsed.items:
+                    await message.channel.send(
+                        "📸 Je n'ai détecté aucun prix alimentaire exploitable sur cette image. "
+                        "Envoie une photo nette d'un ticket de caisse ou d'un prospectus promo."
+                    )
+                    return
+                await message.channel.send(
+                    embed=create_receipt_preview_embed(parsed),
+                    view=ReceiptConfirmView(parsed),
+                )
+            except Exception as exc:
+                logger.exception("Erreur d'analyse d'image : %s", exc)
+                await message.channel.send(
+                    f"⚠️ Impossible d'analyser l'image : `{exc}`"
+                )
         return
 
     content_strip = message.content.strip()
+    content_lower = content_strip.lower()
 
-    # Détection de la commande !planning ou d'un message direct décrivant les restes
     is_planning_cmd = content_strip.startswith("!planning")
-    is_freeform_input = content_strip.lower().startswith("ce week-end j'ai") or content_strip.lower().startswith("ce weekend j'ai")
+    is_reply_to_reminder = (
+        message.reference is not None
+        and _last_reminder_message_id is not None
+        and message.reference.message_id == _last_reminder_message_id
+    )
+    is_freeform = (
+        not content_strip.startswith("!")
+        and any(content_lower.startswith(t) for t in _FREEFORM_TRIGGERS)
+    )
 
-    if is_planning_cmd or is_freeform_input:
-        # Extraction du texte des restes
-        raw_text = content_strip
-        if is_planning_cmd:
-            raw_text = content_strip[len("!planning"):].strip()
-
+    if is_planning_cmd or is_reply_to_reminder or is_freeform:
+        raw_text = content_strip[len("!planning"):].strip() if is_planning_cmd else content_strip
         if not raw_text:
-            help_embed = discord.Embed(
-                title="ℹ️ Comment utiliser le bot Repas & Courses",
-                description=(
-                    "Indiquez ce que vous ramenez de votre week-end pour générer votre planning et votre liste Monoprix !\n\n"
-                    "**Exemple d'utilisation :**\n"
-                    "`!planning Ce week-end j'ai : 1 part de quiche, du poulet rôti, des courgettes`\n\n"
-                    "**Règles appliquées automatiquement :**\n"
-                    "• Vos plats maison sont consommés en priorité dès le lundi/mardi.\n"
-                    "• Chaque dîner préparé compte 2 portions (dîner + tupperware du lendemain midi).\n"
-                    "• La liste de courses sélectionne les meilleures réductions Monoprix de la semaine."
-                ),
-                color=0x3498DB,
+            await message.channel.send(
+                "Indique ce que tu ramènes du week-end (ex. `!planning 1 part de quiche, des courgettes`) ou utilise `/planning`."
             )
-            await message.channel.send(embed=help_embed)
             return
-
         async with message.channel.typing():
             try:
-                await generate_and_send_plan(
-                    channel=message.channel,
-                    user_inventory_text=raw_text,
-                )
+                await generate_and_send_plan(message.channel, raw_text)
             except Exception as exc:
-                logger.exception("Erreur lors de la génération du planning: %s", exc)
-                await message.channel.send(
-                    f"⚠️ Une erreur est survenue lors de la préparation de votre planning : `{exc}`"
-                )
+                logger.exception("Erreur génération planning : %s", exc)
+                await message.channel.send(f"⚠️ Erreur lors de la génération du planning : `{exc}`")
         return
 
-    # Traitement des autres commandes enregistrées (ex: !aide, !promos)
     await bot.process_commands(message)
 
 
 @bot.command(name="aide")
-async def cmd_aide(ctx: commands.Context):
-    """Affiche le message d'aide."""
-    if DISCORD_CHANNEL_ID and ctx.channel.id != DISCORD_CHANNEL_ID:
+async def cmd_aide_prefix(ctx: commands.Context) -> None:
+    if not _is_allowed_channel(ctx.channel.id):
         return
+    await ctx.send(embed=_build_help_embed())
 
-    embed = discord.Embed(
-        title="📖 Guide d'utilisation - Bot Repas & Monoprix",
+
+def _build_help_embed() -> discord.Embed:
+    return discord.Embed(
+        title="📖 Guide MealOps V2 (Leclerc & Monoprix)",
         description=(
-            "Ce bot planifie vos repas étudiants du **Lundi soir au Vendredi midi** et optimise vos courses.\n\n"
-            "**Commandes disponibles :**\n"
-            "• `!planning <votre inventaire>` : Génère le menu complet et la liste de courses.\n"
-            "• `!promos` : Affiche les promotions nationales Monoprix actives de la semaine.\n"
-            "• `!aide` : Affiche ce message d'assistance.\n\n"
-            "**Exemple :**\n"
-            "`!planning Ce week-end j'ai : 1 part de quiche, du poulet rôti, des courgettes, des œufs`"
+            "**Utilisation rapide :**\n"
+            "• Écris directement tes restes (ex. `Ce week-end j'ai : 1 quiche, des courgettes`)\n"
+            "• **Dépose une photo** de ticket de caisse ou prospectus promo pour enregistrer tes vrais prix\n\n"
+            "**Commandes Slash :**\n"
+            "• `/planning <inventaire> [magasin]` — Génère le planning équilibré + comparateur Leclerc/Monoprix\n"
+            "• `/placard voir|ajouter|retirer` — Gère ton placard permanent\n"
+            "• `/profil voir|definir` — Matériel, temps max, budget, bannis, villes des magasins, rappel dimanche\n"
+            "• `/prix chercher|ajouter|synchro|stats` — Consulte ou synchronise ta base de prix (Open Prices)\n"
+            "• `/historique` — Tes derniers repas validés et tes favoris\n"
         ),
         color=0x3498DB,
     )
-    await ctx.send(embed=embed)
 
 
-@bot.command(name="promos")
-async def cmd_promos(ctx: commands.Context, rayon: Optional[str] = None):
-    """Affiche les promotions nationales en cours chez Monoprix."""
-    if DISCORD_CHANNEL_ID and ctx.channel.id != DISCORD_CHANNEL_ID:
+# =====================================================================
+# Slash Commands
+# =====================================================================
+
+@bot.tree.command(name="aide", description="Affiche le guide complet de MealOps V2")
+async def slash_aide(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
         return
+    await interaction.response.send_message(embed=_build_help_embed(), ephemeral=True)
 
-    async with ctx.typing():
-        loop = asyncio.get_running_loop()
-        client = MonoprixClient()
-        promotions = await loop.run_in_executor(None, client.get_promotions, rayon)
 
-        if not promotions:
-            await ctx.send("Aucune promotion trouvée pour ce rayon actuellement.")
-            return
+@bot.tree.command(name="planning", description="Génère ton planning équilibré et compare E.Leclerc vs Monoprix")
+@app_commands.describe(
+    inventaire="Ce que tu ramènes / ce qu'il te reste (ex: 1 part de quiche, 4 œufs)",
+    magasin="Magasin souhaité (auto = recommande le moins cher)",
+)
+async def slash_planning(
+    interaction: discord.Interaction,
+    inventaire: str,
+    magasin: Literal["auto", "leclerc", "monoprix"] = "auto",
+) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    await interaction.response.send_message("⏳ Génération du planning en cours...", ephemeral=True)
+    store_override = None if magasin == "auto" else magasin
+    try:
+        await generate_and_send_plan(interaction.channel, inventaire, store_override=store_override)
+    except Exception as exc:
+        logger.exception("Erreur /planning : %s", exc)
+        await interaction.followup.send(f"⚠️ Erreur lors de la génération : `{exc}`", ephemeral=True)
 
-        embed = discord.Embed(
-            title="🏷️ Promotions Nationales Monoprix (Catalogue Global)",
-            description=f"Top promotions de la semaine ({len(promotions)} articles disponibles) :",
-            color=0xE60012,
+
+# --- Groupe /placard ---
+placard_group = app_commands.Group(name="placard", description="Gère ton placard permanent")
+
+
+@placard_group.command(name="voir", description="Affiche les produits de ton placard permanent")
+async def placard_voir(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    items = get_db().get_pantry()
+    if not items:
+        await interaction.response.send_message("Ton placard est vide.", ephemeral=True)
+        return
+    by_cat: Dict[str, List[str]] = {}
+    for it in items:
+        by_cat.setdefault(it["category"], []).append(f"• {it['display_name']}")
+    embed = discord.Embed(title="🌾 Placard permanent", color=0x2ECC71)
+    for cat, lines in by_cat.items():
+        embed.add_field(name=cat, value="\n".join(lines)[:1024], inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@placard_group.command(name="ajouter", description="Ajoute un article permanent au placard")
+async def placard_ajouter(
+    interaction: discord.Interaction,
+    nom: str,
+    categorie: str = "Placard",
+) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    get_db().add_pantry_item(nom, categorie)
+    await interaction.response.send_message(f"✅ **{nom}** ajouté au placard (*{categorie}*).")
+
+
+@placard_group.command(name="retirer", description="Retire un article du placard permanent")
+async def placard_retirer(interaction: discord.Interaction, nom: str) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    removed = get_db().remove_pantry_item(nom)
+    if removed:
+        await interaction.response.send_message(f"🗑️ **{nom}** retiré du placard.")
+    else:
+        await interaction.response.send_message(f"Aucun article trouvé pour **{nom}**.", ephemeral=True)
+
+
+bot.tree.add_command(placard_group)
+
+
+# --- Groupe /profil ---
+profil_group = app_commands.Group(name="profil", description="Configure ton profil culinaire et tes magasins")
+
+
+@profil_group.command(name="voir", description="Affiche ton profil actuel")
+async def profil_voir(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    p = get_db().get_profile()
+    embed = discord.Embed(title="👤 Ton profil MealOps", color=0x9B59B6)
+    embed.add_field(name="🍳 Matériel", value=p.get("equipment") or "—", inline=False)
+    embed.add_field(name="⏱️ Temps max", value=f"{p.get('max_prep_min', '15')} min", inline=True)
+    embed.add_field(name="💶 Budget max / portion", value=f"{p.get('max_cost_per_portion', '4.0')} €", inline=True)
+    embed.add_field(name="🏪 Magasin par défaut", value=p.get("default_store", "auto"), inline=True)
+    embed.add_field(name="🚫 Aliments bannis / allergies", value=p.get("dislikes") or "Aucun", inline=False)
+    embed.add_field(name="❤️ Préférences", value=p.get("preferences") or "Aucune", inline=False)
+    embed.add_field(
+        name="📍 Magasins Open Prices",
+        value=(
+            f"• **E.Leclerc** : {p.get('leclerc_city') or 'non définie'} "
+            f"(ID: `{p.get('leclerc_location_id') or '—'}`)\n"
+            f"• **Monoprix** : {p.get('monoprix_city') or 'non définie'} "
+            f"(ID: `{p.get('monoprix_location_id') or '—'}`)"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="📅 Rappel dimanche 19h",
+        value="Activé" if p.get("weekly_reminder_enabled", "true") == "true" else "Désactivé",
+        inline=True,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@profil_group.command(name="definir", description="Modifie un ou plusieurs champs de ton profil")
+@app_commands.describe(
+    materiel="Ex: 1 poêle, 1 casserole, micro-ondes, four, airfryer",
+    temps_max="Temps de préparation maximum en minutes",
+    budget_max="Budget maximum par portion en euros",
+    bannis="Aliments bannis ou allergies séparés par des virgules",
+    preferences="Goûts / préférences culinaires",
+    ville_leclerc="Ville de ton E.Leclerc (pour Open Prices)",
+    ville_monoprix="Ville de ton Monoprix (pour Open Prices)",
+    magasin_defaut="auto, leclerc ou monoprix",
+    rappel_dimanche="Activer le rappel automatique du dimanche 19h",
+)
+async def profil_definir(
+    interaction: discord.Interaction,
+    materiel: Optional[str] = None,
+    temps_max: Optional[int] = None,
+    budget_max: Optional[float] = None,
+    bannis: Optional[str] = None,
+    preferences: Optional[str] = None,
+    ville_leclerc: Optional[str] = None,
+    ville_monoprix: Optional[str] = None,
+    magasin_defaut: Optional[Literal["auto", "leclerc", "monoprix"]] = None,
+    rappel_dimanche: Optional[bool] = None,
+) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    db = get_db()
+    updated: List[str] = []
+    if materiel is not None:
+        db.set_profile_field("equipment", materiel)
+        updated.append("matériel")
+    if temps_max is not None and temps_max > 0:
+        db.set_profile_field("max_prep_min", str(temps_max))
+        updated.append("temps_max")
+    if budget_max is not None and budget_max > 0:
+        db.set_profile_field("max_cost_per_portion", f"{budget_max:.2f}")
+        updated.append("budget_max")
+    if bannis is not None:
+        db.set_profile_field("dislikes", bannis)
+        updated.append("bannis")
+    if preferences is not None:
+        db.set_profile_field("preferences", preferences)
+        updated.append("préférences")
+    if ville_leclerc is not None:
+        db.set_profile_field("leclerc_city", ville_leclerc)
+        db.set_profile_field("leclerc_location_id", "")
+        updated.append("ville_leclerc")
+    if ville_monoprix is not None:
+        db.set_profile_field("monoprix_city", ville_monoprix)
+        db.set_profile_field("monoprix_location_id", "")
+        updated.append("ville_monoprix")
+    if magasin_defaut is not None:
+        db.set_profile_field("default_store", magasin_defaut)
+        updated.append("magasin_defaut")
+    if rappel_dimanche is not None:
+        db.set_profile_field("weekly_reminder_enabled", "true" if rappel_dimanche else "false")
+        updated.append("rappel_dimanche")
+
+    if not updated:
+        await interaction.response.send_message("Aucun champ modifié.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"✅ Profil mis à jour : **{', '.join(updated)}**."
+    )
+
+
+bot.tree.add_command(profil_group)
+
+
+# --- Groupe /prix ---
+prix_group = app_commands.Group(name="prix", description="Consulte, ajoute et synchronise les prix Leclerc/Monoprix")
+
+
+@prix_group.command(name="chercher", description="Recherche un produit dans la base de prix locale")
+async def prix_chercher(interaction: discord.Interaction, produit: str) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    matches = get_db().search_prices(produit)
+    if not matches:
+        await interaction.response.send_message(
+            f"Aucun prix enregistré pour **{produit}**. Envoie une photo de ticket ou lance `/prix synchro`.",
+            ephemeral=True,
         )
+        return
+    lines = []
+    for m in matches[:25]:
+        store_lbl = STORE_LABELS.get(m["store"], m["store"])
+        badge = _format_source_badge(m["source"], m.get("promo_details", ""))
+        qty = f" ({m['unit_quantity']})" if m.get("unit_quantity") else ""
+        lines.append(f"• **[{store_lbl}]** {m['display_name']}{qty} : **{m['price']:.2f} €** [{badge}] — `{m['observed_at']}`")
 
-        for p in promotions[:10]:
-            name = p.get("name", "Article")
-            price = p.get("base_price", 0.0)
-            promo_type = p.get("promo_type", "Promotion")
-            dept = p.get("department", "Rayon")
-            embed.add_field(
-                name=f"{name}",
-                value=f"Rayon : *{dept}*\nPrix : **{price:.2f} €** | Remise : **{promo_type}**",
-                inline=True,
-            )
-
-        await ctx.send(embed=embed)
+    embed = discord.Embed(title=f"🔎 Résultats pour « {produit} »", color=0x3498DB)
+    for i, chunk in enumerate(_chunk_lines(lines)):
+        embed.add_field(name="Prix trouvés" if i == 0 else "Suite", value=chunk, inline=False)
+    await interaction.response.send_message(embed=embed)
 
 
-def main():
-    """Point d'entrée principal pour démarrer le bot."""
-    if not DISCORD_TOKEN or DISCORD_TOKEN.strip() == "":
-        logger.error("Erreur: La variable DISCORD_TOKEN est absente du fichier .env !")
-        logger.info("Veuillez renseigner votre token Discord dans .env avant de lancer le bot.")
+@prix_group.command(name="ajouter", description="Ajoute ou met à jour manuellement un prix en base")
+async def prix_ajouter(
+    interaction: discord.Interaction,
+    magasin: Literal["leclerc", "monoprix"],
+    produit: str,
+    prix: float,
+    quantite: str = "",
+    rayon: str = "Épicerie salée",
+) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    if prix <= 0:
+        await interaction.response.send_message("Le prix doit être supérieur à 0 €.", ephemeral=True)
+        return
+    get_db().upsert_price(
+        display_name=produit,
+        store=magasin,
+        price=prix,
+        source="ticket",
+        unit_quantity=quantite,
+        department=rayon,
+    )
+    await interaction.response.send_message(
+        f"✅ Prix enregistré : **[{STORE_LABELS[magasin]}]** {produit} = **{prix:.2f} €** [🧾 Ticket]"
+    )
+
+
+@prix_group.command(name="synchro", description="Synchronise maintenant les prix Open Prices (E.Leclerc & Monoprix)")
+async def prix_synchro(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    await interaction.response.defer(thinking=True)
+    loop = asyncio.get_running_loop()
+    summary = await loop.run_in_executor(None, get_open_prices_client().sync_all_stores, get_db())
+
+    embed = discord.Embed(title="🌐 Synchronisation Open Prices terminée", color=0x2ECC71 if not summary["errors"] else 0xF39C12)
+    embed.add_field(
+        name="E.Leclerc",
+        value=f"**{summary['synced'].get('leclerc', 0)}** prix synchronisés"
+        + (f"\n📍 {summary['locations']['leclerc'].get('osm_name', '')}" if "leclerc" in summary["locations"] else ""),
+        inline=True,
+    )
+    embed.add_field(
+        name="Monoprix",
+        value=f"**{summary['synced'].get('monoprix', 0)}** prix synchronisés"
+        + (f"\n📍 {summary['locations']['monoprix'].get('osm_name', '')}" if "monoprix" in summary["locations"] else ""),
+        inline=True,
+    )
+    if summary.get("purged_promos"):
+        embed.add_field(name="Promos expirées purgées", value=str(summary["purged_promos"]), inline=False)
+    if summary["errors"]:
+        embed.add_field(name="⚠️ Erreurs", value="\n".join(summary["errors"])[:1024], inline=False)
+    await interaction.followup.send(embed=embed)
+
+
+@prix_group.command(name="stats", description="Affiche les statistiques de ta base de prix SQLite")
+async def prix_stats(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    stats = get_db().get_price_stats()
+    embed = discord.Embed(title=f"📊 Base de prix ({stats['total']} entrées actives)", color=0x3498DB)
+    for store in VALID_STORES:
+        s = stats["by_store"][store]
+        embed.add_field(
+            name=STORE_LABELS[store],
+            value=(
+                f"Total : **{s['total']}**\n"
+                f"🧾 Ticket : {s['ticket']} | 🏷️ Promo : {s['promo']} | 🌐 Open Prices : {s['open_prices']}"
+            ),
+            inline=True,
+        )
+    await interaction.response.send_message(embed=embed)
+
+
+bot.tree.add_command(prix_group)
+
+
+# --- /historique ---
+@bot.tree.command(name="historique", description="Affiche tes derniers repas validés et tes favoris")
+async def slash_historique(interaction: discord.Interaction) -> None:
+    if not await _ensure_channel_interaction(interaction):
+        return
+    db = get_db()
+    recent = db.get_recent_meals(days=60, limit=10)
+    favs = db.get_favorite_meals(limit=10)
+
+    embed = discord.Embed(title="📜 Historique & Favoris", color=0xE67E22)
+    recent_lines = [
+        f"• {'⭐ ' if m['is_favorite'] else ''}{m['dish_title']} *({m['cooked_date']})*"
+        for m in recent
+    ]
+    embed.add_field(
+        name="10 derniers repas validés",
+        value="\n".join(recent_lines)[:1024] if recent_lines else "Aucun repas validé pour l'instant.",
+        inline=False,
+    )
+    fav_lines = [f"• ⭐ {m['dish_title']}" for m in favs]
+    embed.add_field(
+        name="Favoris",
+        value="\n".join(fav_lines)[:1024] if fav_lines else "Aucun favori enregistré.",
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+def main() -> None:
+    if not DISCORD_TOKEN or not DISCORD_TOKEN.strip():
+        logger.error("DISCORD_TOKEN absent du fichier .env.")
         sys.exit(1)
 
-    if not DISCORD_CHANNEL_ID:
-        logger.warning(
-            "Avertissement: DISCORD_CHANNEL_ID n'est pas défini. "
-            "Le bot démarrera mais n'écoutera aucun canal tant qu'il n'est pas configuré."
-        )
+    # Initialise SQLite dès le démarrage
+    db = get_db()
+    logger.info("Base SQLite prête : %s", db.db_path)
 
-    logger.info("Démarrage du bot avec le catalogue national de promotions Monoprix")
+    if not DISCORD_CHANNEL_ID:
+        logger.warning("DISCORD_CHANNEL_ID non défini : le bot écoutera sans restriction de salon.")
+
     try:
         bot.run(DISCORD_TOKEN)
     except discord.LoginFailure:
-        logger.critical("Échec de connexion : Le token Discord fourni est invalide.")
+        logger.critical("Échec de connexion : DISCORD_TOKEN invalide.")
         sys.exit(1)
     except Exception as exc:
-        logger.critical("Erreur fatale lors du démarrage du bot : %s", exc)
+        logger.critical("Erreur fatale : %s", exc)
         sys.exit(1)
 
 
 if __name__ == "__main__":
     main()
-

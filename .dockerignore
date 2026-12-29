@@ -2,6 +2,10 @@
 .gitignore
 .env
 .env.*
+data
+*.db
+*.db-wal
+*.db-shm
 .venv
 venv
 env

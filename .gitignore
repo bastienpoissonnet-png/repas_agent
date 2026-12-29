@@ -3,6 +3,12 @@
 .env.local
 .env.*.local
 
+# Données locales SQLite
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # Environnements virtuels
 .venv/
 venv

@@ -14,7 +14,9 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py meal_planner.py monoprix_client.py ./
+COPY database.py open_prices_client.py vision_parser.py meal_planner.py bot.py ./
+
+RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
 
 USER appuser
 

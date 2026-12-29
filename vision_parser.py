@@ -1,0 +1,151 @@
+"""Analyse d'images de tickets de caisse et prospectus promos via Gemini Vision."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import date, timedelta
+from typing import Any, List, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("vision_parser")
+
+try:
+    from google import genai
+    from google.genai import types
+    GENAI_AVAILABLE = True
+except ImportError:
+    GENAI_AVAILABLE = False
+
+
+class ParsedPriceItemSchema(BaseModel):
+    name: str = Field(description="Nom lisible du produit alimentaire en français (abréviations décodées)")
+    price: float = Field(description="Prix unitaire ou promo réellement payé en euros (> 0)")
+    unit_quantity: str = Field(default="", description="Quantité/poids si visible (ex: '500g', '1kg', 'x10')")
+    department: str = Field(
+        default="Épicerie salée",
+        description="Rayon : Fruits & Légumes, Boucherie & Volaille, Poissonnerie, Crèmerie & Fromages, Épicerie salée, Surgelés, Autres",
+    )
+    promo_details: str = Field(default="", description="Détail promo éventuel (ex: '-30%', '2e à -50%')")
+
+
+class ImageParseResultSchema(BaseModel):
+    doc_type: Literal["ticket", "promo", "other"] = Field(
+        description="'ticket' pour un ticket de caisse, 'promo' pour un prospectus/étiquette promo, 'other' si hors sujet"
+    )
+    store: Literal["leclerc", "monoprix", "unknown"] = Field(
+        description="'leclerc' si E.Leclerc, 'monoprix' si Monoprix, sinon 'unknown'"
+    )
+    observed_date: str = Field(default="", description="Date au format YYYY-MM-DD si lisible")
+    promo_expires_at: str = Field(default="", description="Date de fin de promo YYYY-MM-DD si lisible")
+    items: List[ParsedPriceItemSchema] = Field(default_factory=list)
+    summary: str = Field(default="", description="Résumé court en 1 phrase")
+
+
+def _next_sunday_iso(from_date: Optional[date] = None) -> str:
+    d = from_date or date.today()
+    days_ahead = (6 - d.weekday()) % 7
+    if days_ahead == 0:
+        days_ahead = 7
+    return (d + timedelta(days=days_ahead)).isoformat()
+
+
+def _build_vision_prompt(hint: str = "") -> str:
+    prompt = (
+        "Analyse cette image liée aux courses alimentaires en France.\n"
+        "1. Détermine doc_type :\n"
+        "   - 'ticket' si c'est un ticket de caisse / reçu de courses\n"
+        "   - 'promo' si c'est un prospectus, catalogue ou étiquette de promotion en rayon\n"
+        "   - 'other' si ce n'est ni l'un ni l'autre\n"
+        "2. Détermine store : 'leclerc' (E.Leclerc / Leclerc Drive), 'monoprix' (Monoprix / Monop'), ou 'unknown'.\n"
+        "3. Extrait UNIQUEMENT les produits alimentaires/ingrédients avec un prix > 0 :\n"
+        "   - Décode les abréviations de ticket français (ex: 'FILET POUL 500G' -> name='Filets de poulet', unit_quantity='500g').\n"
+        "   - IGNORE les sacs plastiques, consignes, sous-totaux, totaux, TVA, moyens de paiement, points fidélité et lignes de remise globale déjà déduites.\n"
+        "   - Pour un prospectus promo, renseigne promo_details (ex: '-30%', '2e à -50%', '30% cagnotté').\n"
+        "   - Classe department parmi : 'Fruits & Légumes', 'Boucherie & Volaille', 'Poissonnerie', 'Crèmerie & Fromages', 'Épicerie salée', 'Surgelés', 'Autres'.\n"
+        "4. Si la date est lisible, mets-la au format YYYY-MM-DD dans observed_date (et promo_expires_at pour une promo).\n"
+    )
+    if hint and hint.strip():
+        prompt += f"\nIndice fourni par l'utilisateur : \"{hint.strip()}\"\n"
+    return prompt
+
+
+class VisionParser:
+    """Parseur Gemini Vision pour tickets de caisse et prospectus promos."""
+
+    MODEL_NAME = "gemini-2.5-flash"
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        client: Any = None,
+    ):
+        self.api_key = os.getenv("GEMINI_API_KEY") if api_key is None else api_key
+        if self.api_key in (None, "", "your_gemini_api_key_here"):
+            self.api_key = None
+
+        if client is not None:
+            self.client = client
+        elif self.api_key and GENAI_AVAILABLE:
+            self.client = genai.Client(api_key=self.api_key)
+        else:
+            self.client = None
+
+    def parse_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        hint: str = "",
+    ) -> ImageParseResultSchema:
+        """Analyse une photo de ticket ou de prospectus promo."""
+        if not self.client:
+            raise RuntimeError(
+                "GEMINI_API_KEY non configurée : impossible d'analyser la photo du ticket/prospectus."
+            )
+        if not image_bytes:
+            raise ValueError("Image vide.")
+
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg")
+        prompt = _build_vision_prompt(hint)
+
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ImageParseResultSchema,
+            temperature=0.1,
+        )
+
+        response = self.client.models.generate_content(
+            model=self.MODEL_NAME,
+            contents=[image_part, prompt],
+            config=config,
+        )
+
+        raw_data = json.loads(response.text)
+        result = ImageParseResultSchema.model_validate(raw_data)
+
+        # Normalise les dates et filtre les articles à prix nul/négatif
+        today_str = date.today().isoformat()
+        if not result.observed_date or len(result.observed_date) < 10:
+            result.observed_date = today_str
+        else:
+            result.observed_date = result.observed_date[:10]
+
+        if result.doc_type == "promo":
+            if not result.promo_expires_at or len(result.promo_expires_at) < 10:
+                result.promo_expires_at = _next_sunday_iso()
+            else:
+                result.promo_expires_at = result.promo_expires_at[:10]
+        else:
+            result.promo_expires_at = ""
+
+        result.items = [
+            item for item in result.items
+            if item.name and item.name.strip() and float(item.price or 0.0) > 0
+        ]
+        for item in result.items:
+            item.name = item.name.strip()
+            item.price = round(float(item.price), 2)
+
+        return result

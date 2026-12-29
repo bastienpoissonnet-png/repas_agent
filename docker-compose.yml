@@ -9,8 +9,14 @@ services:
       - .env
     environment:
       - TZ=Europe/Paris
+      - DB_PATH=/app/data/repas.db
+    volumes:
+      - repas_data:/app/data
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  repas_data:

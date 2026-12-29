@@ -1,436 +1,410 @@
-"""Tests unitaires et de validation du système de repas et courses."""
+"""Suite de tests unitaires V2 (100% isolée, sans réseau)."""
+
+from __future__ import annotations
 
 import json
+import tempfile
 import unittest
-from datetime import datetime
-from unittest.mock import MagicMock, patch
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
 
-from meal_planner import MealPlanner, RECIPE_CATALOG, Ingredient
-from monoprix_client import MonoprixClient, get_promotions
-from bot import _chunk_lines, create_menu_embed, create_daily_embeds, create_shopping_embed
+import httpx
 
-
-class TestMonoprixClient(unittest.TestCase):
-    """Vérifie le bon fonctionnement du client Monoprix national."""
-
-    def setUp(self):
-        self.client = MonoprixClient()
-
-    def test_get_promotions_structure(self):
-        promos = self.client.get_promotions()
-        self.assertIsInstance(promos, list)
-        self.assertGreater(len(promos), 0)
-
-        for item in promos:
-            self.assertIn("name", item)
-            self.assertIn("base_price", item)
-            self.assertIn("promo_type", item)
-            self.assertIn("department", item)
-            self.assertIsInstance(item["base_price"], (int, float))
-            self.assertGreater(len(item["name"]), 0)
-
-    def test_category_filter(self):
-        promos_legumes = self.client.get_promotions(category="Fruits & Légumes")
-        self.assertGreater(len(promos_legumes), 0)
-        for p in promos_legumes:
-            self.assertTrue(
-                "fruits" in p["department"].lower() or "légumes" in p["department"].lower() or "fruits & legumes" in p["department"].lower()
-            )
+import bot
+from database import RepasDB
+from meal_planner import MealPlanner, StoreComparison, WeeklyPlan
+from open_prices_client import OpenPricesClient, infer_department
+from vision_parser import ImageParseResultSchema, ParsedPriceItemSchema, VisionParser
 
 
-class TestMealPlanner(unittest.TestCase):
-    """Vérifie les contraintes logistiques, la dynamique temporelle et les règles tupperware."""
+class _FakeGeminiResponse:
+    def __init__(self, payload: dict):
+        self.text = json.dumps(payload, ensure_ascii=False)
 
-    def setUp(self):
-        self.promos = get_promotions()
-        self.planner = MealPlanner(promotions=self.promos)
 
-    def test_full_week_tupperware_pairing(self):
-        """Vérifie le cycle complet Lundi soir -> Vendredi midi quand démarré le Lundi."""
-        dt_lundi = datetime(2026, 10, 5)  # Lundi
-        plan = self.planner.build_plan(
-            "Ce week-end j'ai : 1 part de quiche, du poulet rôti, des courgettes",
-            current_date=dt_lundi,
+class _FakeGeminiClient:
+    def __init__(self, responses: list):
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+        self.models = self
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _FakeGeminiResponse(item)
+
+
+class TestDatabase(unittest.TestCase):
+    def test_pantry_seeded_once_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "repas.db")
+            db1 = RepasDB(db_path)
+            names = [p["display_name"] for p in db1.get_pantry()]
+            self.assertIn("Riz basmati", names)
+            self.assertTrue(db1.remove_pantry_item("Riz basmati"))
+
+            # Réouverture : ne doit PAS ré-insérer l'article retiré
+            db2 = RepasDB(db_path)
+            names2 = [p["display_name"] for p in db2.get_pantry()]
+            self.assertNotIn("Riz basmati", names2)
+
+    def test_price_priority_promo_over_ticket_over_open_prices(self):
+        db = RepasDB(":memory:")
+        today = date.today().isoformat()
+        tomorrow = (date.today() + timedelta(days=2)).isoformat()
+
+        db.upsert_price("Filets de poulet", "leclerc", 6.50, "open_prices", "500g", "Boucherie & Volaille", observed_at=today)
+        best = db.find_best_price("Filets de poulet", "leclerc")
+        self.assertEqual(best["source"], "open_prices")
+        self.assertAlmostEqual(best["price"], 6.50)
+
+        db.upsert_price("Filets de poulet", "leclerc", 5.90, "ticket", "500g", "Boucherie & Volaille", observed_at=today)
+        best = db.find_best_price("poulet", "leclerc")
+        self.assertEqual(best["source"], "ticket")
+        self.assertAlmostEqual(best["price"], 5.90)
+
+        db.upsert_price(
+            "Filets de poulet", "leclerc", 4.50, "promo", "500g", "Boucherie & Volaille",
+            promo_details="-25%", observed_at=today, expires_at=tomorrow,
         )
+        best = db.find_best_price("Filets de poulet", "leclerc")
+        self.assertEqual(best["source"], "promo")
+        self.assertAlmostEqual(best["price"], 4.50)
+        self.assertEqual(best["promo_details"], "-25%")
 
-        # 8 repas au total (4 dîners + 4 déjeuners)
-        self.assertEqual(len(plan.schedule), 8)
+    def test_expired_promos_ignored_and_purged(self):
+        db = RepasDB(":memory:")
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        db.upsert_price("Courgettes", "monoprix", 1.20, "promo", expires_at=yesterday)
+        db.upsert_price("Courgettes", "monoprix", 2.90, "ticket")
 
-        slots_by_day = {s.day: s for s in plan.schedule}
-        expected_days = [
-            "Lundi soir", "Mardi midi",
-            "Mardi soir", "Mercredi midi",
-            "Mercredi soir", "Jeudi midi",
-            "Jeudi soir", "Vendredi midi",
-        ]
-        for day in expected_days:
-            self.assertIn(day, slots_by_day)
+        best = db.find_best_price("Courgettes", "monoprix")
+        self.assertEqual(best["source"], "ticket")
+        self.assertAlmostEqual(best["price"], 2.90)
 
-        # Règle cruciale : AUCUNE cuisine le midi
-        for day in ["Mardi midi", "Mercredi midi", "Jeudi midi", "Vendredi midi"]:
-            slot = slots_by_day[day]
-            self.assertFalse(slot.is_cooked, f"Le déjeuner {day} ne doit pas nécessiter de cuisine !")
+        purged = db.purge_expired_promos()
+        self.assertEqual(purged, 1)
 
-        self.assertLessEqual(len(plan.preparations), 4)
+    def test_history_favorites_and_profile(self):
+        db = RepasDB(":memory:")
+        db.add_meal_history("Dahl lentilles", "Lundi soir", 1.8)
+        self.assertEqual(len(db.get_recent_meals(days=21)), 1)
+        self.assertEqual(len(db.get_favorite_meals()), 0)
 
-    def test_dynamic_schedule_wednesday_to_friday(self):
-        """Vérifie que la planification lancée un mercredi ne génère QUE Mercredi soir -> Vendredi midi."""
-        dt_mercredi = datetime(2026, 10, 7)  # Mercredi
-        plan = self.planner.build_plan("Rien", current_date=dt_mercredi)
+        self.assertTrue(db.toggle_favorite("Dahl lentilles"))
+        self.assertEqual(len(db.get_favorite_meals()), 1)
+        self.assertFalse(db.toggle_favorite("Dahl lentilles"))
+        self.assertEqual(len(db.get_favorite_meals()), 0)
 
-        days_in_schedule = [s.day for s in plan.schedule]
-        self.assertEqual(
-            days_in_schedule,
-            ["Mercredi soir", "Jeudi midi", "Jeudi soir", "Vendredi midi"],
-        )
-        self.assertEqual(len(plan.preparations), 2)
-        slots_by_day = {s.day: s for s in plan.schedule}
-        self.assertFalse(slots_by_day["Jeudi midi"].is_cooked)
-        self.assertFalse(slots_by_day["Vendredi midi"].is_cooked)
+        db.set_profile_field("dislikes", "saumon, brocoli")
+        self.assertEqual(db.get_profile()["dislikes"], "saumon, brocoli")
 
-    def test_dynamic_schedule_thursday_to_friday(self):
-        """Vérifie que la planification lancée un jeudi ne génère QUE Jeudi soir -> Vendredi midi."""
-        dt_jeudi = datetime(2026, 10, 8)  # Jeudi
-        plan = self.planner.build_plan("Rien", current_date=dt_jeudi)
-
-        days_in_schedule = [s.day for s in plan.schedule]
-        self.assertEqual(days_in_schedule, ["Jeudi soir", "Vendredi midi"])
-        self.assertEqual(len(plan.preparations), 1)
-
-    def test_explicit_user_text_day_override(self):
-        """Vérifie qu'une mention textuelle (ex. 'mercredi à vendredi') prévaut sur la date courante."""
-        dt_lundi = datetime(2026, 10, 5)
-        plan = self.planner.build_plan(
-            "mercredi à vendredi : 1 part de quiche",
-            current_date=dt_lundi,
-        )
-        days_in_schedule = [s.day for s in plan.schedule]
-        self.assertEqual(
-            days_in_schedule,
-            ["Mercredi soir", "Jeudi midi", "Jeudi soir", "Vendredi midi"],
-        )
-
-    def test_pantry_staples_never_in_shopping_list(self):
-        """Vérifie que Riz et Pâtes ne sont JAMAIS ajoutés à la liste de courses."""
-        dt_lundi = datetime(2026, 10, 5)
-        plan = self.planner.build_plan("rien", current_date=dt_lundi)
-
-        shopping_names = [it.name.lower() for it in plan.shopping_list]
-        for name in shopping_names:
-            self.assertNotIn("riz", name, "Le riz du placard ne doit pas être sur la liste de courses !")
-            self.assertNotIn("pates", name, "Les pâtes du placard ne doivent pas être sur la liste !")
-            self.assertNotIn("pâtes", name, "Les pâtes du placard ne doivent pas être sur la liste !")
-            self.assertNotIn("penne", name, "Les penne du placard ne doivent pas être sur la liste !")
-
-        self.assertGreater(len(plan.pantry_staples_used), 0)
-
-    def test_recipe_prep_time_under_15_min(self):
-        """Vérifie que toutes les recettes du catalogue sont rapides (< 15 min de prépa)."""
-        for recipe in RECIPE_CATALOG:
-            self.assertLess(
-                recipe.prep_time_min,
-                15,
-                f"La recette '{recipe.title}' dépasse 15 min ({recipe.prep_time_min} min)",
-            )
-
-    def test_weekend_leftovers_priority(self):
-        """Vérifie que les plats apportés sont consommés dès le premier créneau."""
-        dt_lundi = datetime(2026, 10, 5)
-        user_input = "Ce week-end j'ai : 1 part de quiche, du poulet rôti"
-        plan = self.planner.build_plan(user_input, current_date=dt_lundi)
-
-        slots_by_day = {s.day: s for s in plan.schedule}
-        lundi_soir = slots_by_day["Lundi soir"]
-        mardi_midi = slots_by_day["Mardi midi"]
-
-        self.assertIn("quiche", lundi_soir.dish_title.lower())
-        self.assertIn("poulet", mardi_midi.dish_title.lower())
-
-    def test_shopping_list_has_rayons_and_promos(self):
-        """Vérifie que la liste de courses est classée par rayon avec mentions de promos."""
-        dt_lundi = datetime(2026, 10, 5)
-        plan = self.planner.build_plan("rien", current_date=dt_lundi)
-        self.assertGreater(len(plan.shopping_list), 0)
-
-        rayons = {it.department for it in plan.shopping_list}
-        self.assertGreater(len(rayons), 1)
-
-        has_promo = any(it.on_promo for it in plan.shopping_list)
-        self.assertTrue(has_promo, "Au moins une promotion Monoprix doit être mobilisée")
+        stats = db.get_price_stats()
+        self.assertEqual(stats["total"], 0)
 
 
-class TestGeminiLLMPlanner(unittest.TestCase):
-    """Vérifie l'intégration du LLM Gemini 2.5 Flash avec appel mocké."""
+class TestOpenPricesClient(unittest.TestCase):
+    def test_infer_department(self):
+        self.assertEqual(infer_department("Filets de poulet fermier"), "Boucherie & Volaille")
+        self.assertEqual(infer_department("Pavés de saumon"), "Poissonnerie")
+        self.assertEqual(infer_department("Courgettes bio"), "Fruits & Légumes")
+        self.assertEqual(infer_department("Mozzarella di Bufala"), "Crèmerie & Fromages")
+        self.assertEqual(infer_department("Lentilles corail"), "Épicerie salée")
 
-    @patch("meal_planner.genai.Client")
-    def test_gemini_planner_execution_mocked(self, mock_client_cls):
-        """Vérifie que l'appel à gemini-2.5-flash est correctement construit et parsé."""
-        mock_client = MagicMock()
-        mock_client_cls.return_value = mock_client
+    def test_fetch_local_plus_national_fallback_priority(self):
+        requests_seen: list[httpx.Request] = []
 
-        mock_response = MagicMock()
-        mock_response.text = json.dumps({
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_seen.append(request)
+            if request.url.path.endswith("/locations"):
+                self.assertIn("osm_name__like", request.url.params)
+                self.assertIn("osm_address_city__like", request.url.params)
+                self.assertEqual(request.url.params.get("osm_address_country__like"), "France")
+                return httpx.Response(200, json={
+                    "items": [{"id": 42, "osm_name": "E.Leclerc", "osm_address_city": "Nantes", "price_count": 500}]
+                })
+            if request.url.params.get("location_id") == "42":
+                return httpx.Response(200, json={
+                    "items": [
+                        {
+                            "product": {"product_name": "Courgettes", "product_quantity": 1, "product_quantity_unit": "kg"},
+                            "price": 1.89,
+                            "date": "2026-12-20",
+                        }
+                    ]
+                })
+            if request.url.params.get("location__osm_name__like") == "Leclerc":
+                return httpx.Response(200, json={
+                    "items": [
+                        {
+                            "product": {"product_name": "Courgettes", "product_quantity": 1, "product_quantity_unit": "kg"},
+                            "price": 2.99,  # Ne doit PAS écraser le prix local 1.89 €
+                            "date": "2026-12-21",
+                        },
+                        {
+                            "product": {"product_name": "Lentilles corail", "product_quantity": 500, "product_quantity_unit": "g"},
+                            "price": 1.45,
+                            "date": "2026-12-21",
+                        },
+                    ]
+                })
+            return httpx.Response(404, json={})
+
+        transport = httpx.MockTransport(handler)
+        with httpx.Client(transport=transport) as http_client:
+            op = OpenPricesClient(client=http_client)
+            db = RepasDB(":memory:")
+            db.set_profile_field("leclerc_city", "Nantes")
+            items, loc = op.fetch_store_prices("leclerc", city="Nantes")
+
+            self.assertEqual(loc["id"], 42)
+            by_name = {i["display_name"]: i for i in items}
+            self.assertAlmostEqual(by_name["Courgettes"]["price"], 1.89)
+            self.assertAlmostEqual(by_name["Lentilles corail"]["price"], 1.45)
+
+    def test_sync_all_stores_handles_network_errors(self):
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("No internet", request=request)
+
+        with httpx.Client(transport=httpx.MockTransport(failing_handler)) as http_client:
+            op = OpenPricesClient(client=http_client)
+            db = RepasDB(":memory:")
+            summary = op.sync_all_stores(db)
+            self.assertEqual(summary["synced"]["leclerc"], 0)
+            self.assertEqual(summary["synced"]["monoprix"], 0)
+            self.assertEqual(len(summary["errors"]), 2)
+
+
+class TestVisionParser(unittest.TestCase):
+    def test_parse_ticket_and_filter_zero_prices(self):
+        fake_client = _FakeGeminiClient([{
+            "doc_type": "ticket",
+            "store": "leclerc",
+            "observed_date": "2026-12-28",
+            "promo_expires_at": "",
+            "items": [
+                {"name": "Filets de poulet", "price": 5.49, "unit_quantity": "500g", "department": "Boucherie & Volaille", "promo_details": ""},
+                {"name": "Sac caisse", "price": 0.0, "unit_quantity": "", "department": "Autres", "promo_details": ""},
+            ],
+            "summary": "Ticket E.Leclerc",
+        }])
+        parser = VisionParser(api_key="fake", client=fake_client)
+        res = parser.parse_image(b"\x89PNGfake", "image/png", hint="courses leclerc")
+        self.assertEqual(res.doc_type, "ticket")
+        self.assertEqual(res.store, "leclerc")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(res.items[0].name, "Filets de poulet")
+        self.assertEqual(res.promo_expires_at, "")
+
+    def test_parse_promo_assigns_default_expiry(self):
+        fake_client = _FakeGeminiClient([{
+            "doc_type": "promo",
+            "store": "monoprix",
+            "observed_date": "",
+            "promo_expires_at": "",
+            "items": [
+                {"name": "Mozzarella", "price": 1.99, "unit_quantity": "125g", "department": "Crèmerie & Fromages", "promo_details": "-30%"},
+            ],
+            "summary": "Catalogue promo",
+        }])
+        parser = VisionParser(api_key="fake", client=fake_client)
+        res = parser.parse_image(b"fake", "image/jpeg")
+        self.assertEqual(res.doc_type, "promo")
+        self.assertTrue(len(res.promo_expires_at) == 10)
+
+    def test_requires_api_key(self):
+        parser = VisionParser(api_key="", client=None)
+        with self.assertRaises(RuntimeError):
+            parser.parse_image(b"fake", "image/jpeg")
+
+
+class TestMealPlannerV2(unittest.TestCase):
+    def _sample_gemini_plan(self, cost: float = 3.0) -> dict:
+        return {
             "start_day": "Mercredi soir",
             "schedule": [
                 {
                     "day": "Mercredi soir",
                     "meal_type": "Dîner",
-                    "dish_title": "Omelette fondante aux oignons & riz sauté",
+                    "dish_title": "Poulet citron courgettes & riz",
                     "is_cooked": True,
-                    "notes": "Cuisiner en double portion (1 part ce soir, 1 part demain midi)",
-                    "prep_time_min": 10,
+                    "notes": "Double portion",
+                    "prep_time_min": 12,
                     "utensils": "1 poêle",
-                    "recipe_ingredients": ["Oeufs — 4", "Oignons — 3", "Riz basmati — 150g"],
-                    "recipe_steps": ["Cuis le riz 10 min.", "Émince les oignons et fais-les dorer 5 min.", "Ajoute les oeufs battus et brouille 3 min.", "Mélange avec le riz."],
-                    "cost_per_portion_eur": 0.8,
+                    "balanced_summary": "Poulet • Courgettes • Riz",
+                    "recipe_ingredients": ["Filets de poulet — 250g", "Courgettes — 2 pièces", "Riz basmati — 150g"],
+                    "recipe_steps": ["Cuire le riz.", "Dorer le poulet.", "Ajouter les courgettes."],
+                    "cost_per_portion_eur": cost,
                 },
                 {
                     "day": "Jeudi midi",
                     "meal_type": "Déjeuner",
-                    "dish_title": "Tupperware : Omelette fondante aux oignons & riz sauté",
+                    "dish_title": "Tupperware : Poulet citron courgettes & riz",
                     "is_cooked": False,
                     "tupperware_origin": "Mercredi soir",
-                    "notes": "Tupperware prêt à réchauffer au micro-ondes (0 min cuisine)",
+                    "notes": "Réchauffer 2 min",
                     "prep_time_min": 0,
-                    "utensils": "",
-                },
-                {
-                    "day": "Jeudi soir",
-                    "meal_type": "Dîner",
-                    "dish_title": "Poêlée express de poulet fermier aux courgettes",
-                    "is_cooked": True,
-                    "notes": "Cuisiner en double portion",
-                    "prep_time_min": 10,
-                    "utensils": "1 poêle",
-                    "recipe_ingredients": ["Filets de poulet — 250g", "Courgettes — 1 pièce", "Riz basmati — 150g"],
-                    "recipe_steps": ["Cuis le riz 10 min.", "Dore le poulet 5 min.", "Ajoute les courgettes 4 min.", "Sers et mets la moitié en tupperware."],
-                    "cost_per_portion_eur": 3.2,
-                },
-                {
-                    "day": "Vendredi midi",
-                    "meal_type": "Déjeuner",
-                    "dish_title": "Tupperware : Poêlée express de poulet fermier aux courgettes",
-                    "is_cooked": False,
-                    "tupperware_origin": "Jeudi soir",
-                    "notes": "Tupperware prêt à réchauffer",
-                    "prep_time_min": 0,
-                    "utensils": "",
+                    "cost_per_portion_eur": cost,
                 },
             ],
             "preparations": [
                 {
                     "slot_name": "Préparation 1",
-                    "recipe_title": "Omelette fondante aux oignons & riz sauté",
+                    "recipe_title": "Poulet citron courgettes & riz",
                     "portions": 2,
                     "dinner_day": "Mercredi soir",
                     "lunch_day": "Jeudi midi",
                     "is_weekend_item": False,
-                    "source_notes": "Valorisation des 4 oeufs et 3 oignons",
-                    "prep_time_min": 10,
-                    "utensils": "1 poêle",
-                },
-                {
-                    "slot_name": "Préparation 2",
-                    "recipe_title": "Poêlée express de poulet fermier aux courgettes",
-                    "portions": 2,
-                    "dinner_day": "Jeudi soir",
-                    "lunch_day": "Vendredi midi",
-                    "is_weekend_item": False,
-                    "source_notes": "Promo Monoprix poulet -30%",
-                    "prep_time_min": 10,
-                    "utensils": "1 poêle",
-                },
+                }
             ],
             "shopping_list": [
-                {
-                    "name": "Filets de poulet fermier d'Auvergne (500g)",
-                    "department": "Boucherie & Volaille",
-                    "quantity": "250g",
-                    "on_promo": True,
-                    "promo_details": "-30%",
-                    "base_price": 7.45,
-                },
-                {
-                    "name": "Courgettes fraîches bio de France (1kg)",
-                    "department": "Fruits & Légumes",
-                    "quantity": "1 pièce",
-                    "on_promo": True,
-                    "promo_details": "-20%",
-                    "base_price": 2.99,
-                },
+                {"name": "Filets de poulet", "department": "Boucherie & Volaille", "quantity": "250g", "estimated_price": 4.0},
+                {"name": "Courgettes", "department": "Fruits & Légumes", "quantity": "2 pièces", "estimated_price": 2.0},
+                {"name": "Riz basmati", "department": "Épicerie salée", "quantity": "150g", "estimated_price": 1.5},
+                {"name": "Sauce soja", "department": "Épicerie salée", "quantity": "1 bouteille", "estimated_price": 2.5},
             ],
-            "weekend_items_used": ["4 oeufs", "3 oignons"],
-            "pantry_staples_used": ["Riz basmati"],
-            "total_estimated_price": 10.44,
-        })
-        mock_client.models.generate_content.return_value = mock_response
-
-        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
-        plan = planner.build_plan("il me reste 4 oeufs et 3 oignons")
-
-        # Vérification des assertions métier
-        self.assertEqual(len(plan.schedule), 4)
-        self.assertEqual(plan.start_day, "Mercredi soir")
-        self.assertIn("Omelette", plan.schedule[0].dish_title)
-        self.assertFalse(plan.schedule[1].is_cooked, "Le déjeuner du jeudi midi doit être un tupperware")
-        self.assertIn("4 oeufs", plan.weekend_items_used)
-        self.assertEqual(len(plan.preparations), 2)
-
-        # Vérification qu'aucun féculent (riz/pâtes) n'a été inséré dans la liste de courses
-        for item in plan.shopping_list:
-            self.assertNotIn("riz", item.name.lower())
-            self.assertNotIn("pates", item.name.lower())
-
-        # La recette détaillée et le coût sont bien repris pour le dîner cuisiné
-        dinner = plan.schedule[0]
-        self.assertEqual(len(dinner.ingredients), 3)
-        self.assertGreaterEqual(len(dinner.steps), 4)
-        self.assertAlmostEqual(dinner.cost_per_portion, 0.8)
-        self.assertEqual(mock_client.models.generate_content.call_count, 1)
-
-    @staticmethod
-    def _minimal_plan_json(dish: str, cost: float) -> str:
-        """Réponse Gemini minimale (1 duo Jeudi soir / Vendredi midi) avec un coût donné."""
-        return json.dumps({
-            "start_day": "Jeudi soir",
-            "schedule": [
-                {
-                    "day": "Jeudi soir", "meal_type": "Dîner", "dish_title": dish, "is_cooked": True,
-                    "notes": "Double portion", "prep_time_min": 10, "utensils": "1 poêle",
-                    "recipe_ingredients": ["Ingrédient — 100g"],
-                    "recipe_steps": ["Étape 1", "Étape 2", "Étape 3", "Étape 4"],
-                    "cost_per_portion_eur": cost,
-                },
-                {
-                    "day": "Vendredi midi", "meal_type": "Déjeuner", "dish_title": f"Tupperware : {dish}",
-                    "is_cooked": False, "tupperware_origin": "Jeudi soir", "notes": "Tupperware",
-                    "prep_time_min": 0, "utensils": "",
-                },
-            ],
-            "preparations": [],
-            "shopping_list": [],
             "weekend_items_used": [],
-            "pantry_staples_used": [],
-            "total_estimated_price": 0.0,
-        })
+            "pantry_staples_used": ["Riz basmati"],
+        }
 
-    @patch("meal_planner.genai.Client")
-    def test_over_budget_triggers_one_retry(self, mock_client_cls):
-        """Un repas à ~11 €/portion doit déclencher une seconde demande et retenir la version abordable."""
-        mock_client = MagicMock()
-        mock_client_cls.return_value = mock_client
-        mock_client.models.generate_content.side_effect = [
-            MagicMock(text=self._minimal_plan_json("Entrecôte & gratin dauphinois", 11.0)),
-            MagicMock(text=self._minimal_plan_json("Omelette aux oignons & riz", 1.5)),
-        ]
+    def test_fallback_flags_and_dynamic_schedule(self):
+        db = RepasDB(":memory:")
+        planner = MealPlanner(db=db, api_key="", client=None)
 
-        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
+        plan_wed = planner.build_plan("rien", current_date=datetime(2026, 10, 7))
+        self.assertTrue(plan_wed.used_fallback)
+        self.assertTrue(bool(plan_wed.fallback_reason))
+        self.assertEqual([s.day for s in plan_wed.schedule], ["Mercredi soir", "Jeudi midi", "Jeudi soir", "Vendredi midi"])
+        for slot in plan_wed.schedule:
+            if slot.is_cooked:
+                self.assertTrue(slot.balanced_summary)
+
+        plan_thu = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        self.assertEqual([s.day for s in plan_thu.schedule], ["Jeudi soir", "Vendredi midi"])
+
+    def test_profile_dislikes_and_history_avoided_in_fallback(self):
+        db = RepasDB(":memory:")
+        db.set_profile_field("dislikes", "poulet, thon")
+        db.add_meal_history("Dahl express de lentilles corail, épinards & lait de coco (sur riz)")
+        planner = MealPlanner(db=db, api_key="", client=None)
+
         plan = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        title = plan.schedule[0].dish_title.lower()
+        self.assertNotIn("poulet", title)
+        self.assertNotIn("thon", title)
+        self.assertNotIn("dahl", title)
 
-        self.assertEqual(mock_client.models.generate_content.call_count, 2)
-        retry_prompt = mock_client.models.generate_content.call_args_list[1].kwargs["contents"]
-        self.assertIn("dépassait le budget", retry_prompt)
-        self.assertIn("Entrecôte", retry_prompt)
-        self.assertEqual(plan.schedule[0].dish_title, "Omelette aux oignons & riz")
-        self.assertLessEqual(plan.schedule[0].cost_per_portion, 4.0)
+    def test_gemini_enrichment_pantry_filter_and_store_comparison(self):
+        db = RepasDB(":memory:")
+        db.add_pantry_item("Sauce soja", "Sauces")
+        db.upsert_price("Filets de poulet", "leclerc", 3.50, "ticket", "250g", "Boucherie & Volaille")
+        db.upsert_price("Filets de poulet", "monoprix", 5.20, "open_prices", "250g", "Boucherie & Volaille")
+        db.upsert_price("Courgettes", "leclerc", 1.50, "promo", "2 pièces", "Fruits & Légumes", promo_details="-20%")
+        db.upsert_price("Courgettes", "monoprix", 2.40, "ticket", "2 pièces", "Fruits & Légumes")
 
-    @patch("meal_planner.genai.Client")
-    def test_within_budget_does_not_retry(self, mock_client_cls):
-        """Un repas à ~3.8 € (dans la limite de ~4 € / 8 € double portion) ne relance pas Gemini."""
-        mock_client = MagicMock()
-        mock_client_cls.return_value = mock_client
-        mock_client.models.generate_content.return_value = MagicMock(
-            text=self._minimal_plan_json("Pavé de saumon", 3.8)
+        fake_client = _FakeGeminiClient([self._sample_gemini_plan(cost=3.0)])
+        planner = MealPlanner(db=db, api_key="fake", client=fake_client)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 7))
+
+        self.assertFalse(plan.used_fallback)
+        names = [i.name for i in plan.shopping_list]
+        self.assertNotIn("Riz basmati", names)
+        self.assertNotIn("Sauce soja", names)
+        self.assertAlmostEqual(plan.comparison.leclerc_total, 5.00)
+        self.assertAlmostEqual(plan.comparison.monoprix_total, 7.60)
+        self.assertEqual(plan.comparison.recommended_store, "leclerc")
+        self.assertEqual(plan.comparison.leclerc_real_count, 2)
+        self.assertEqual(plan.selected_store, "leclerc")
+
+        # Force Monoprix depuis le texte
+        fake_client2 = _FakeGeminiClient([self._sample_gemini_plan(cost=3.0)])
+        planner2 = MealPlanner(db=db, api_key="fake", client=fake_client2)
+        plan_mon = planner2.build_plan("pour monoprix", current_date=datetime(2026, 10, 7))
+        self.assertEqual(plan_mon.selected_store, "monoprix")
+        self.assertAlmostEqual(plan_mon.total_estimated_price, 7.60)
+
+    def test_budget_retry_triggered(self):
+        db = RepasDB(":memory:")
+        fake_client = _FakeGeminiClient([
+            self._sample_gemini_plan(cost=6.5),
+            self._sample_gemini_plan(cost=3.2),
+        ])
+        planner = MealPlanner(db=db, api_key="fake", client=fake_client)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 7))
+        self.assertEqual(len(fake_client.calls), 2)
+        self.assertAlmostEqual(plan.schedule[0].cost_per_portion, 3.2)
+
+    def test_swap_day_preserves_other_days(self):
+        db = RepasDB(":memory:")
+        planner = MealPlanner(db=db, api_key="", client=None)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 7))
+        thu_before = next(s.dish_title for s in plan.schedule if s.day == "Jeudi soir")
+        wed_before = next(s.dish_title for s in plan.schedule if s.day == "Mercredi soir")
+
+        swapped = planner.swap_day(plan, "Mercredi soir", reason="sans poulet")
+        thu_after = next(s.dish_title for s in swapped.schedule if s.day == "Jeudi soir")
+        wed_after = next(s.dish_title for s in swapped.schedule if s.day == "Mercredi soir")
+
+        self.assertEqual(thu_before, thu_after)
+        self.assertNotEqual(wed_before, wed_after)
+        self.assertNotIn("poulet", wed_after.lower())
+
+
+class TestBotFormatting(unittest.TestCase):
+    def test_intro_embed_fallback_warning(self):
+        db = RepasDB(":memory:")
+        planner = MealPlanner(db=db, api_key="", client=None)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        embed = bot.create_intro_embed(plan)
+        field_names = [f.name for f in embed.fields]
+        self.assertTrue(any("secours" in n.lower() for n in field_names))
+
+        plan.used_fallback = False
+        embed_ok = bot.create_intro_embed(plan)
+        self.assertFalse(any("secours" in f.name.lower() for f in embed_ok.fields))
+
+    def test_shopping_embed_badges_and_comparison(self):
+        db = RepasDB(":memory:")
+        db.upsert_price("Filets de poulet", "leclerc", 3.50, "ticket", "250g", "Boucherie & Volaille")
+        db.upsert_price("Courgettes", "leclerc", 1.50, "promo", "2 pièces", "Fruits & Légumes", promo_details="-20%")
+        db.upsert_price("Crème fraîche", "leclerc", 1.10, "open_prices", "10cl", "Crèmerie & Fromages")
+
+        planner = MealPlanner(db=db, api_key="", client=None)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        embed = bot.create_shopping_embed(plan, store="leclerc")
+        self.assertIn("E.Leclerc", embed.description)
+        self.assertIn("Monoprix", embed.description)
+        full_text = "\n".join(f.value for f in embed.fields)
+        self.assertIn("Ticket", full_text)
+        self.assertIn("Promo", full_text)
+        self.assertIn("Open Prices", full_text)
+
+    def test_daily_embeds_include_balance_and_receipt_preview(self):
+        db = RepasDB(":memory:")
+        planner = MealPlanner(db=db, api_key="", client=None)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 8))
+        embeds = bot.create_daily_embeds(plan)
+        self.assertEqual(len(embeds), 1)
+        self.assertIn("🥗", embeds[0].fields[0].value)
+
+        parsed = ImageParseResultSchema(
+            doc_type="ticket",
+            store="leclerc",
+            observed_date="2026-12-28",
+            items=[ParsedPriceItemSchema(name="Poulet", price=5.0, unit_quantity="500g", department="Boucherie & Volaille")],
+            summary="Ticket du jour",
         )
+        prev = bot.create_receipt_preview_embed(parsed)
+        self.assertIn("5.00 €", prev.fields[-1].value)
 
-        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
-        planner.build_plan("rien", current_date=datetime(2026, 10, 8))
-        self.assertEqual(mock_client.models.generate_content.call_count, 1)
-
-    @patch("meal_planner.genai.Client")
-    def test_system_prompt_contains_budget_and_recipe_rules(self, mock_client_cls):
-        planner = MealPlanner(promotions=get_promotions(), api_key="fake_test_gemini_key")
-        prompt = planner._build_system_prompt()
-        self.assertIn("BUDGET STRICT", prompt)
-        self.assertIn("4 €", prompt)
-        self.assertIn("8 €", prompt)
-        self.assertIn("recipe_steps", prompt)
-        self.assertIn("recipe_ingredients", prompt)
-
-
-class TestBudgetAndRecipes(unittest.TestCase):
-    """Budget ~4 € par repas (8 € double portion) et recettes détaillées (moteur de secours, sans LLM)."""
-
-    def setUp(self):
-        self.planner = MealPlanner(promotions=get_promotions())
-
-    def test_catalog_recipes_are_affordable_and_detailed(self):
-        for recipe in RECIPE_CATALOG:
-            self.assertLessEqual(
-                recipe.est_cost_per_portion, 4.0, f"'{recipe.title}' dépasse le budget de 4 €/repas"
-            )
-            self.assertGreaterEqual(len(recipe.steps), 4, f"'{recipe.title}' n'a pas assez d'étapes détaillées")
-            self.assertTrue(recipe.ingredients)
-
-    def test_every_cooked_dinner_has_recipe_and_cost(self):
-        plan = self.planner.build_plan("rien", current_date=datetime(2026, 10, 5))
-        cooked = [s for s in plan.schedule if s.is_cooked]
-        self.assertEqual(len(cooked), 4)
-        for slot in cooked:
-            self.assertTrue(slot.ingredients, f"{slot.dish_title} : ingrédients manquants")
-            self.assertGreaterEqual(len(slot.steps), 4, f"{slot.dish_title} : étapes manquantes")
-            self.assertGreater(slot.cost_per_portion, 0)
-            self.assertLessEqual(slot.cost_per_portion, 4.0)
-
-    def test_recipe_ingredients_hide_pantry_label(self):
-        plan = self.planner.build_plan("rien", current_date=datetime(2026, 10, 5))
-        for slot in plan.schedule:
-            for ing in slot.ingredients:
-                self.assertNotIn("(placard)", ing)
-
-
-class TestDiscordEmbeds(unittest.TestCase):
-    """Vérifie que les Embeds découpés par jour et de courses se génèrent proprement."""
-
-    def test_split_daily_embeds_generation(self):
-        dt_mercredi = datetime(2026, 10, 7)
-        planner = MealPlanner(promotions=get_promotions())
-        plan = planner.build_plan("1 part de quiche", current_date=dt_mercredi)
-
-        daily_embeds = create_daily_embeds(plan)
-        self.assertEqual(len(daily_embeds), 2)
-        for embed in daily_embeds:
-            self.assertIsNotNone(embed.title)
-            self.assertGreater(len(embed.fields), 1)
-
-        shopping_embed = create_shopping_embed(plan)
-        self.assertIsNotNone(shopping_embed.title)
-        self.assertGreater(len(shopping_embed.fields), 0)
-
-    def test_daily_embed_shows_recipe_and_cost(self):
-        plan = MealPlanner(promotions=get_promotions()).build_plan("rien", current_date=datetime(2026, 10, 8))
-        embed = create_daily_embeds(plan)[0]
-        names = [f.name for f in embed.fields]
-        self.assertTrue(any("Ingrédients" in n for n in names))
-        self.assertTrue(any("Recette" in n for n in names))
-        dinner_field = next(f for f in embed.fields if f.name.startswith(("🍳", "♨️")))
-        self.assertIn("€/repas", dinner_field.value)
-
-    def test_embeds_respect_discord_limits(self):
-        """Champs ≤ 1024 caractères et embed ≤ 6000, même avec une recette très longue."""
-        long_steps = [f"Étape {i} : " + "détail très long " * 15 for i in range(1, 9)]
-        plan = MealPlanner(promotions=get_promotions()).build_plan("rien", current_date=datetime(2026, 10, 8))
-        plan.schedule[0].steps = long_steps
-        for embed in create_daily_embeds(plan):
-            for f in embed.fields:
-                self.assertLessEqual(len(f.value), 1024)
-            self.assertLessEqual(len(embed), 6000)
-
-    def test_chunk_lines_limits(self):
-        chunks = _chunk_lines(["x" * 400] * 5, limit=1000)
-        self.assertTrue(all(len(c) <= 1000 for c in chunks))
-        self.assertEqual(sum(c.count("x") for c in chunks), 2000)
-        self.assertEqual(_chunk_lines([]), ["—"])
+    def test_chunk_lines_respects_limit(self):
+        chunks = bot._chunk_lines(["a" * 400, "b" * 400, "c" * 400], limit=900)
+        self.assertEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 900)
 
 
 if __name__ == "__main__":

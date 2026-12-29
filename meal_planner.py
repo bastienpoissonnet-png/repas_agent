@@ -1,16 +1,14 @@
-"""Moteur de planification des repas et d'optimisation des courses étudiantes via Gemini LLM.
+"""Moteur de planification des repas V2 (SQLite + Gemini 2.5 Flash + comparateur Leclerc/Monoprix).
 
-Ce module utilise le modèle gemini-2.5-flash (via le SDK google-genai) pour :
-1. Interpréter intelligemment en langage naturel les messages de l'utilisateur
-   (restes, ingrédients disparates, envies, contraintes).
-2. Déterminer dynamiquement les créneaux restants jusqu'au vendredi midi selon la date/heure.
-3. Appliquer la règle d'or du tupperware : 1 dîner préparé en double portion = déjeuner du lendemain.
-4. Valoriser en priorité absolue les ingrédients et restes apportés par l'utilisateur.
-5. Concevoir des recettes express (< 15 min, 1 seul ustensile) adaptées à un étudiant.
-6. Ne JAMAIS ajouter le riz et les pâtes à la liste de courses (considérés toujours en stock dans le placard).
-7. Aligner les achats manquants avec les promotions Monoprix de la semaine.
-
-Inclut un mécanisme de secours local robuste si GEMINI_API_KEY n'est pas encore renseignée.
+Fonctionnalités V2 :
+1. Zéro faux catalogue : s'appuie uniquement sur la base SQLite locale (ticket, promo, open_prices).
+2. Comparateur 1 magasin par course : calcule le panier estimé E.Leclerc vs Monoprix.
+3. Mémoire SQLite injectée dans Gemini : profil (matériel, bannis, goûts, temps max),
+   placard réel configurable, historique récent (anti-répétition) et favoris.
+4. Équilibre alimentaire imposé : 1 protéine + 1 légume + 1 féculent par dîner cuisiné.
+5. Règle Tupperware x2 (0 min de cuisine le midi) et plafond ≤ max_cost_per_portion (4 € par défaut).
+6. Changement ciblé d'un seul jour (`swap_day`) sans tout régénérer.
+7. Fallback local honnête (drapeau `used_fallback=True` + `fallback_reason`).
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -27,7 +24,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-# Chargement des variables d'environnement
+from database import RepasDB, STORE_LABELS, VALID_STORES, _tokenize, normalize_text
+
 load_dotenv()
 
 logger = logging.getLogger("meal_planner")
@@ -37,7 +35,6 @@ if not logger.handlers:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-# Import du SDK officiel google-genai
 try:
     from google import genai
     from google.genai import types
@@ -46,27 +43,23 @@ except ImportError:
     GENAI_AVAILABLE = False
     logger.warning("Package google-genai non disponible. Le moteur fonctionnera en mode local.")
 
-
-# Budget cible : un repas (une portion) ne doit pas coûter plus de ~4 € (8 € la double portion)
 MAX_COST_PER_PORTION_EUR = 4.0
-BUDGET_TOLERANCE = 1.15  # "environ 4 €" (tolérance jusqu'à ~4.60 € avant de redemander une version moins chère)
+BUDGET_TOLERANCE = 1.15
 
-
-def _normalize_text(text: str) -> str:
-    """Normalise une chaîne de texte (minuscules, sans accents) pour la comparaison."""
-    text = unicodedata.normalize("NFKD", text).encode("ASCII", "ignore").decode("utf-8")
-    return text.lower().strip()
-
-
-# Féculents et condiments toujours présents dans le placard de l'étudiant
-PANTRY_STAPLES_KEYWORDS = {
-    "riz", "basmati", "pates", "pâtes", "penne", "spaghetti",
-    "coquillettes", "tagliatelles", "nouilles", "sel", "poivre", "huile", "eau"
+# Estimations réalistes de secours (uniquement si absent de SQLite ET non estimé par Gemini)
+_DEPT_DEFAULT_PRICE: Dict[str, float] = {
+    "Boucherie & Volaille": 4.20,
+    "Poissonnerie": 4.80,
+    "Fruits & Légumes": 2.20,
+    "Crèmerie & Fromages": 2.50,
+    "Épicerie salée": 1.90,
+    "Surgelés": 3.00,
+    "Autres": 2.50,
 }
 
 
 # =====================================================================
-# Modèles Pydantic pour la sortie structurée JSON de Gemini
+# Schémas Pydantic pour les sorties JSON structurées de Gemini
 # =====================================================================
 
 class MealSlotSchema(BaseModel):
@@ -76,19 +69,23 @@ class MealSlotSchema(BaseModel):
     is_cooked: bool = Field(description="True si préparé le soir même, False si réchauffage/tupperware")
     tupperware_origin: Optional[str] = Field(default=None, description="Jour du dîner d'origine si tupperware")
     notes: str = Field(default="", description="Conseil rapide ou mention tupperware/réchauffage")
-    prep_time_min: int = Field(default=10, description="Temps de prépa (< 15 min)")
-    utensils: str = Field(default="1 poêle", description="Ustensile principal nécessaire")
+    prep_time_min: int = Field(default=10, description="Temps de préparation en minutes")
+    utensils: str = Field(default="1 poêle", description="Ustensile(s) nécessaire(s)")
+    balanced_summary: str = Field(
+        default="",
+        description="Dîner cuisiné uniquement : 'Protéine • Légume • Féculent' (ex: 'Poulet • Courgettes • Riz')",
+    )
     recipe_ingredients: List[str] = Field(
         default_factory=list,
         description="Dîner cuisiné uniquement : ingrédients avec quantités pour 2 portions (ex: 'Filets de poulet — 250g')",
     )
     recipe_steps: List[str] = Field(
         default_factory=list,
-        description="Dîner cuisiné uniquement : 4 à 7 étapes très concrètes pour un débutant (feu, durées, quantités)",
+        description="Dîner cuisiné uniquement : 4 à 7 étapes très concrètes pour un débutant",
     )
     cost_per_portion_eur: float = Field(
         default=0.0,
-        description="Coût estimé d'UNE portion en euros (doit rester ~4 € maximum, soit 8 € pour la double portion)",
+        description="Coût estimé d'UNE portion en euros (≤ budget max, soit 2x ce montant pour la double portion)",
     )
 
 
@@ -105,26 +102,33 @@ class PlannedPreparationSchema(BaseModel):
 
 
 class ShoppingItemSchema(BaseModel):
-    name: str = Field(description="Nom de l'article à acheter chez Monoprix (JAMAIS riz ni pâtes)")
-    department: str = Field(description="Rayon Monoprix (ex: 'Fruits & Légumes', 'Boucherie & Volaille', etc.)")
+    name: str = Field(description="Nom simple du produit à acheter (JAMAIS un article déjà dans le placard)")
+    department: str = Field(description="Rayon : Fruits & Légumes, Boucherie & Volaille, Poissonnerie, Crèmerie & Fromages, Épicerie salée, Surgelés, Autres")
     quantity: str = Field(description="Quantité requise pour les portions prévues")
-    on_promo: bool = Field(default=False, description="True si l'article est en promo Monoprix")
-    promo_details: str = Field(default="", description="Ex: '-30%', '2e à -50%', '30% cagnotté'")
-    base_price: float = Field(default=0.0, description="Prix indicatif en euros")
+    estimated_price: float = Field(default=2.5, description="Estimation réaliste en euros du produit à acheter (paquet ou poids indiqué)")
 
 
 class GeminiPlanResponseSchema(BaseModel):
-    start_day: str = Field(description="Premier créneau actif (ex: 'Mercredi soir')")
+    start_day: str = Field(description="Premier créneau actif (ex: 'Lundi soir')")
     schedule: List[MealSlotSchema]
     preparations: List[PlannedPreparationSchema]
     shopping_list: List[ShoppingItemSchema]
-    weekend_items_used: List[str] = Field(default_factory=list, description="Denrées et restes fournis valorisés")
-    pantry_staples_used: List[str] = Field(default_factory=list, description="Féculents du placard utilisés (ex: Riz, Pâtes)")
-    total_estimated_price: float = Field(default=0.0)
+    weekend_items_used: List[str] = Field(default_factory=list)
+    pantry_staples_used: List[str] = Field(default_factory=list)
+
+
+class GeminiSwapDaySchema(BaseModel):
+    dinner: MealSlotSchema
+    lunch: MealSlotSchema
+    new_dish_ingredients: List[ShoppingItemSchema] = Field(
+        default_factory=list,
+        description="Ingrédients à acheter uniquement pour ce nouveau plat (hors placard et hors restes)",
+    )
+    pantry_staples_used: List[str] = Field(default_factory=list)
 
 
 # =====================================================================
-# Modèles de données internes (utilisés par bot.py et les tests)
+# Dataclasses internes
 # =====================================================================
 
 @dataclass
@@ -133,6 +137,8 @@ class Ingredient:
     quantity: str = ""
     department: str = "Épicerie salée"
     keywords: List[str] = field(default_factory=list)
+    estimated_price: float = 2.0
+    is_pantry: bool = False
 
 
 @dataclass
@@ -145,11 +151,10 @@ class Recipe:
     prep_time_min: int = 10
     utensils: str = "1 poêle"
     est_cost_per_portion: float = 3.0
-    is_leftover_adaptation: bool = False
+    balanced_summary: str = ""
 
 
 def _format_ingredient(ing: Ingredient) -> str:
-    """Formate un ingrédient pour l'affichage (ex: 'Filets de poulet — 250g')."""
     name = ing.name.replace(" (placard)", "")
     return f"{name} — {ing.quantity}" if ing.quantity else name
 
@@ -157,16 +162,17 @@ def _format_ingredient(ing: Ingredient) -> str:
 @dataclass
 class MealSlot:
     day: str
-    meal_type: str  # 'Dîner' ou 'Déjeuner'
+    meal_type: str
     dish_title: str
-    is_cooked: bool  # True si préparé ce soir-là, False si réchauffage ou tupperware
+    is_cooked: bool
     tupperware_origin: Optional[str] = None
     notes: str = ""
     prep_time_min: int = 10
     utensils: str = ""
-    ingredients: List[str] = field(default_factory=list)  # Recette : ingrédients avec quantités (2 portions)
-    steps: List[str] = field(default_factory=list)  # Recette : étapes détaillées
-    cost_per_portion: float = 0.0  # Coût estimé d'une portion en euros
+    balanced_summary: str = ""
+    ingredients: List[str] = field(default_factory=list)
+    steps: List[str] = field(default_factory=list)
+    cost_per_portion: float = 0.0
 
 
 @dataclass
@@ -187,9 +193,28 @@ class ShoppingItem:
     name: str
     department: str
     quantity: str
-    on_promo: bool = False
-    promo_details: str = ""
-    base_price: float = 0.0
+    estimated_price: float = 2.5
+    price_leclerc: float = 2.5
+    source_leclerc: str = "estimated"  # "promo" | "ticket" | "open_prices" | "estimated"
+    promo_leclerc: str = ""
+    price_monoprix: float = 2.5
+    source_monoprix: str = "estimated"
+    promo_monoprix: str = ""
+
+    def price_for(self, store: str) -> Tuple[float, str, str]:
+        if store == "monoprix":
+            return self.price_monoprix, self.source_monoprix, self.promo_monoprix
+        return self.price_leclerc, self.source_leclerc, self.promo_leclerc
+
+
+@dataclass
+class StoreComparison:
+    leclerc_total: float = 0.0
+    leclerc_real_count: int = 0
+    monoprix_total: float = 0.0
+    monoprix_real_count: int = 0
+    total_items: int = 0
+    recommended_store: str = "leclerc"
 
 
 @dataclass
@@ -198,203 +223,201 @@ class WeeklyPlan:
     preparations: List[PlannedPreparation]
     shopping_list: List[ShoppingItem]
     weekend_items_used: List[str]
-    promotions_used: List[Dict[str, Any]]
-    total_estimated_price: float = 0.0
-    start_day: str = "Lundi soir"
     pantry_staples_used: List[str] = field(default_factory=list)
+    start_day: str = "Lundi soir"
+    selected_store: str = "leclerc"
+    forced_store: Optional[str] = None
+    comparison: StoreComparison = field(default_factory=StoreComparison)
+    used_fallback: bool = False
+    fallback_reason: str = ""
+    total_estimated_price: float = 0.0
+
+    def sync_total_for_store(self, store: Optional[str] = None) -> None:
+        target = store or self.selected_store
+        if target not in VALID_STORES:
+            target = "leclerc"
+        self.selected_store = target
+        self.total_estimated_price = (
+            self.comparison.monoprix_total if target == "monoprix" else self.comparison.leclerc_total
+        )
 
 
-# Bibliothèque de recettes de secours (fallback local si LLM indisponible)
-# Quantités données pour 2 portions (1 dîner + 1 tupperware). Coût estimé par portion, toujours <= 4 € (8 € par double portion).
+# Catalogue équilibré de secours (1 protéine + 1 légume + 1 féculent par recette, ≤ 4 €/portion)
 RECIPE_CATALOG: List[Recipe] = [
     Recipe(
-        id="poulet_curry_minute",
+        id="poulet_curry_courgettes_riz",
         title="Poêlée express de poulet au curry & courgettes (sur riz)",
         ingredients=[
-            Ingredient("Filets de poulet", "250g", "Boucherie & Volaille", ["filet de poulet", "poulet", "escalope"]),
-            Ingredient("Courgettes fraîches", "1 pièce", "Fruits & Légumes", ["courgette", "courgettes"]),
-            Ingredient("Crème fraîche", "10cl", "Crèmerie & Fromages", ["creme", "creme fraiche"]),
-            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
+            Ingredient("Filets de poulet", "250g", "Boucherie & Volaille", ["poulet", "filet", "escalope"], 3.50),
+            Ingredient("Courgettes", "2 pièces", "Fruits & Légumes", ["courgette", "courgettes"], 1.40),
+            Ingredient("Crème fraîche", "10cl", "Crèmerie & Fromages", ["creme", "creme fraiche"], 1.10),
+            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
         ],
-        instructions_brief="Dorer le poulet émincé 5 min à la poêle avec les dés de courgette, lier à la crème et au curry. Servir sur le riz.",
+        instructions_brief="Dorer le poulet émincé avec les courgettes, lier crème et curry, servir sur le riz.",
         steps=[
-            "Mets 300 ml d'eau salée à bouillir dans une casserole, ajoute le riz et laisse cuire 10 min à feu moyen (couvercle).",
-            "Pendant ce temps, coupe le poulet en petits morceaux et la courgette en petits dés.",
-            "Fais chauffer 1 cuillère à soupe d'huile dans une poêle à feu vif, ajoute le poulet et fais-le dorer 5 min en remuant.",
-            "Ajoute les dés de courgette et laisse cuire 4 min en remuant de temps en temps.",
-            "Baisse le feu, verse la crème, ajoute 1 cuillère à café de curry, sale et poivre, mélange 2 min.",
-            "Égoutte le riz et sers-le avec la poêlée. Mets la moitié dans un tupperware pour demain midi.",
+            "Fais bouillir 300 ml d'eau salée, ajoute le riz et cuis 10 min à feu moyen couvert.",
+            "Coupe le poulet en petits dés et les courgettes en petits morceaux.",
+            "Dans une poêle chaude huilée, fais dorer le poulet 5 min à feu vif.",
+            "Ajoute les courgettes et cuis 4 min en remuant.",
+            "Baisse le feu, ajoute la crème, 1 c. à café de curry, sel et poivre, mélange 2 min.",
+            "Sers sur le riz et mets la moitié en tupperware pour demain midi.",
         ],
         prep_time_min=10,
-        utensils="1 poêle",
-        est_cost_per_portion=2.8,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=3.0,
+        balanced_summary="Poulet • Courgettes • Riz",
     ),
     Recipe(
-        id="penne_mozzarella_mutti",
-        title="Penne minute à la Mozzarella fondante & coulis Mutti",
+        id="penne_hache_tomates",
+        title="Penne façon bolognese express aux tomates & bœuf haché",
         ingredients=[
-            Ingredient("Coulis de tomates", "250g", "Épicerie salée", ["coulis de tomates", "coulis"]),
-            Ingredient("Mozzarella di Bufala", "1 boule (125g)", "Crèmerie & Fromages", ["mozzarella", "fromage"]),
-            Ingredient("Tomates cerises", "100g", "Fruits & Légumes", ["tomates cerises"]),
-            Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
+            Ingredient("Steaks hachés pur bœuf", "2 pièces (200g)", "Boucherie & Volaille", ["boeuf", "steak", "hache"], 3.20),
+            Ingredient("Coulis de tomates", "250g", "Épicerie salée", ["coulis", "tomate"], 1.20),
+            Ingredient("Carottes râpées ou en dés", "150g", "Fruits & Légumes", ["carotte", "carottes"], 0.90),
+            Ingredient("Pâtes penne (placard)", "200g", "Épicerie salée", ["penne", "pate", "pates"], 0.0, is_pantry=True),
         ],
-        instructions_brief="Cuire les penne al dente, verser le coulis chaud avec les tomates cerises et la mozzarella coupée qui fond instantanément.",
+        instructions_brief="Émietter le bœuf haché avec la carotte, verser le coulis chaud et mélanger aux penne.",
         steps=[
-            "Fais bouillir 1,5 L d'eau avec 1 cuillère à café de sel, ajoute les penne et cuis-les 10 à 11 min (goûte-en une pour vérifier).",
-            "Pendant ce temps, coupe les tomates cerises en deux et la mozzarella en petits cubes.",
-            "Dans une petite casserole, chauffe le coulis avec les tomates cerises 5 min à feu doux, sale et poivre.",
-            "Égoutte les pâtes, remets-les dans la casserole et verse la sauce dessus.",
-            "Ajoute la mozzarella, mélange 1 min hors du feu : elle fond avec la chaleur.",
-            "Sers la moitié, mets le reste dans un tupperware pour demain midi.",
-        ],
-        prep_time_min=10,
-        utensils="1 casserole",
-        est_cost_per_portion=2.3,
-    ),
-    Recipe(
-        id="saumon_poele_brocolis",
-        title="Pavé de saumon poêlé express & brocolis croquants (sur riz)",
-        ingredients=[
-            Ingredient("Pavés de saumon", "2 pièces", "Poissonnerie", ["saumon", "poisson"]),
-            Ingredient("Brocolis frais ou bio", "250g", "Fruits & Légumes", ["brocoli", "brocolis"]),
-            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
-        ],
-        instructions_brief="Snacker le saumon 3 min par face à la poêle, cuire les fleurettes de brocolis 5 min dans l'eau bouillante et servir sur le riz.",
-        steps=[
-            "Mets 300 ml d'eau salée à bouillir, ajoute le riz et cuis 10 min à couvert.",
-            "Coupe le brocoli en petites fleurettes et plonge-les 5 min dans l'eau bouillante (ou avec le riz les 5 dernières minutes).",
-            "Fais chauffer 1 cuillère à soupe d'huile dans une poêle à feu moyen-vif.",
-            "Pose les pavés de saumon côté peau, cuis 3 à 4 min, retourne et cuis encore 3 min. Sale et poivre.",
-            "Égoutte riz et brocolis, dresse avec le saumon. Mets la moitié dans un tupperware pour demain.",
-        ],
-        prep_time_min=10,
-        utensils="1 poêle",
-        est_cost_per_portion=3.8,
-    ),
-    Recipe(
-        id="fajita_bowl_poulet",
-        title="Fajita-bowl rapide au poulet sauté & poivrons (sur riz)",
-        ingredients=[
-            Ingredient("Filets de poulet", "250g", "Boucherie & Volaille", ["filet de poulet", "poulet", "escalope"]),
-            Ingredient("Poivrons tricolores", "1 pièce", "Fruits & Légumes", ["poivron", "poivrons"]),
-            Ingredient("Coulis de tomates", "100g", "Épicerie salée", ["coulis de tomates", "coulis"]),
-            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
-        ],
-        instructions_brief="Saisir les lamelles de poulet et de poivron 6 min à feu vif, ajouter 2 cuillères de coulis et déposer sur le riz.",
-        steps=[
-            "Mets 300 ml d'eau salée à bouillir, ajoute le riz et cuis 10 min à couvert.",
-            "Coupe le poulet en fines lamelles et le poivron en bandes (retire les graines).",
-            "Chauffe 1 cuillère à soupe d'huile dans une poêle à feu vif, saisis le poulet 4 min en remuant.",
-            "Ajoute les poivrons et cuis 4 min de plus.",
-            "Verse 2 cuillères à soupe de coulis, sale, poivre, ajoute du paprika si tu en as, mélange 2 min.",
-            "Sers sur le riz et garde la moitié en tupperware pour demain midi.",
+            "Fais bouillir 1,5 L d'eau salée et cuis les penne 10 min.",
+            "Émiette les steaks hachés dans une poêle chaude huilée et cuis 4 min.",
+            "Ajoute les carottes coupées finement et cuis 3 min.",
+            "Verse le coulis de tomates, sale, poivre, laisse mijoter 5 min à feu doux.",
+            "Égoutte les pâtes, mélange avec la sauce et garde la moitié en tupperware.",
         ],
         prep_time_min=12,
-        utensils="1 poêle",
-        est_cost_per_portion=2.9,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=2.65,
+        balanced_summary="Bœuf haché • Carottes • Pâtes",
     ),
     Recipe(
-        id="hache_italien_penne",
-        title="Bœuf haché express façon bolognese & penne",
+        id="dahl_lentilles_epinards_riz",
+        title="Dahl express de lentilles corail, épinards & lait de coco (sur riz)",
         ingredients=[
-            Ingredient("Steaks hachés pur bœuf", "2 pièces (200g)", "Boucherie & Volaille", ["boeuf", "steak", "viande hachee"]),
-            Ingredient("Coulis de tomates", "250g", "Épicerie salée", ["coulis de tomates", "coulis"]),
-            Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
+            Ingredient("Lentilles corail", "150g", "Épicerie salée", ["lentille", "lentilles"], 1.10),
+            Ingredient("Épinards frais ou surgelés", "200g", "Fruits & Légumes", ["epinard", "epinards"], 1.50),
+            Ingredient("Lait de coco", "20cl", "Épicerie salée", ["coco", "lait de coco"], 1.40),
+            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
         ],
-        instructions_brief="Émietter le steak haché 4 min dans la poêle, verser le coulis Mutti chaud et mélanger aux penne cuites.",
+        instructions_brief="Cuire les lentilles dans le lait de coco avec épinards et curry, servir sur riz.",
         steps=[
-            "Fais bouillir 1,5 L d'eau salée, ajoute les penne et cuis-les 10 à 11 min.",
-            "Pendant ce temps, fais chauffer 1 cuillère à café d'huile dans une poêle à feu vif.",
-            "Émiette les steaks hachés dans la poêle avec une cuillère en bois et cuis 4 min jusqu'à ce qu'il n'y ait plus de rose.",
-            "Verse le coulis, sale, poivre (herbes de Provence si tu as), laisse mijoter 5 min à feu doux.",
-            "Égoutte les pâtes et mélange-les à la sauce. Mets la moitié dans un tupperware.",
-        ],
-        prep_time_min=10,
-        utensils="1 poêle",
-        est_cost_per_portion=2.4,
-    ),
-    Recipe(
-        id="poelee_champignons_oeufs",
-        title="Poêlée minute de champignons dorés & œufs au plat",
-        ingredients=[
-            Ingredient("Champignons de Paris", "200g", "Fruits & Légumes", ["champignon", "champignons"]),
-            Ingredient("Œufs plein air", "4 pièces", "Crèmerie & Fromages", ["oeuf", "oeufs"]),
-            Ingredient("Penne Rigate (placard)", "150g", "Épicerie salée", ["penne", "pates"]),
-        ],
-        instructions_brief="Faire sauter les champignons émincés 5 min dans la poêle, casser 2 œufs par assiette et accompagner de pâtes.",
-        steps=[
-            "Fais bouillir 1,5 L d'eau salée et cuis les pâtes 10 à 11 min.",
-            "Émince les champignons (ou utilise ceux déjà émincés).",
-            "Chauffe 1 cuillère à soupe d'huile dans une poêle à feu vif, ajoute les champignons et cuis 5 min sans trop remuer pour qu'ils dorent. Sale et poivre.",
-            "Pousse les champignons sur le côté, casse les œufs dans la poêle et cuis 3 min jusqu'à ce que le blanc soit pris.",
-            "Égoutte les pâtes, sers avec les champignons et les œufs. Pour le tupperware, mets les œufs durs-cuits (laisse-les bien cuire).",
-        ],
-        prep_time_min=10,
-        utensils="1 poêle",
-        est_cost_per_portion=1.8,
-    ),
-    Recipe(
-        id="saumon_creme_penne",
-        title="Penne crémeuses au saumon fondant et ciboulette",
-        ingredients=[
-            Ingredient("Pavés de saumon", "2 pièces", "Poissonnerie", ["saumon", "poisson"]),
-            Ingredient("Crème fraîche", "15cl", "Crèmerie & Fromages", ["creme", "creme fraiche"]),
-            Ingredient("Penne Rigate (placard)", "200g", "Épicerie salée", ["penne", "pates"]),
-        ],
-        instructions_brief="Cuire les penne, émietter le saumon poêlé 4 min directement dedans avec la crème fraîche chaude.",
-        steps=[
-            "Fais bouillir 1,5 L d'eau salée et cuis les penne 10 à 11 min.",
-            "Dans une poêle avec un filet d'huile à feu moyen, cuis les pavés de saumon 3 min par face.",
-            "Émiette le saumon à la fourchette directement dans la poêle (retire la peau).",
-            "Ajoute la crème fraîche, sale, poivre, chauffe 2 min à feu doux.",
-            "Égoutte les pâtes, mélange-les à la sauce et sers. Mets la moitié dans un tupperware.",
-        ],
-        prep_time_min=10,
-        utensils="1 casserole",
-        est_cost_per_portion=3.8,
-    ),
-    Recipe(
-        id="dahl_express_lentilles",
-        title="Dahl express de lentilles corail au lait de coco (sur riz)",
-        ingredients=[
-            Ingredient("Lentilles corail", "150g", "Épicerie salée", ["lentilles", "lentille"]),
-            Ingredient("Lait de coco", "20cl", "Épicerie salée", ["coco", "lait de coco"]),
-            Ingredient("Coulis de tomates", "100g", "Épicerie salée", ["coulis de tomates", "coulis"]),
-            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"]),
-        ],
-        instructions_brief="Cuire les lentilles 10 min directement dans le lait de coco et le coulis avec curry/sel, servir sur le riz.",
-        steps=[
-            "Mets 300 ml d'eau salée à bouillir pour le riz, ajoute-le et cuis 10 min à couvert.",
-            "Rince les lentilles corail sous l'eau froide dans une passoire.",
-            "Dans une casserole, mets les lentilles, le lait de coco, le coulis et 20 cl d'eau.",
-            "Ajoute 1 cuillère à café de curry, sale, poivre, et fais cuire 10 à 12 min à feu doux en remuant : les lentilles doivent fondre en purée.",
-            "Sers le dahl sur le riz égoutté. Mets la moitié dans un tupperware pour demain.",
+            "Fais bouillir 300 ml d'eau salée et cuis le riz 10 min à couvert.",
+            "Rince les lentilles corail sous l'eau froide.",
+            "Dans une casserole, mets les lentilles, le lait de coco, 20 cl d'eau et 1 c. à café de curry.",
+            "Fais mijoter 10 min à feu doux en remuant régulièrement.",
+            "Ajoute les épinards 2 min avant la fin, sale et poivre. Sers sur le riz.",
         ],
         prep_time_min=12,
         utensils="1 casserole",
-        est_cost_per_portion=1.6,
+        est_cost_per_portion=2.0,
+        balanced_summary="Lentilles corail • Épinards • Riz",
     ),
     Recipe(
-        id="omelette_courgettes_fromage",
-        title="Omelette moelleuse aux courgettes & mozzarella (sur penne)",
+        id="fajita_bowl_poulet_poivrons",
+        title="Fajita-bowl rapide de poulet sauté & poivrons (sur riz)",
         ingredients=[
-            Ingredient("Œufs plein air", "4 pièces", "Crèmerie & Fromages", ["oeuf", "oeufs"]),
-            Ingredient("Courgettes fraîches", "1 pièce", "Fruits & Légumes", ["courgette", "courgettes"]),
-            Ingredient("Mozzarella di Bufala", "1 boule (125g)", "Crèmerie & Fromages", ["mozzarella", "fromage"]),
-            Ingredient("Penne Rigate (placard)", "150g", "Épicerie salée", ["penne", "pates"]),
+            Ingredient("Filets de poulet", "250g", "Boucherie & Volaille", ["poulet", "filet"], 3.50),
+            Ingredient("Poivrons tricolores", "2 pièces", "Fruits & Légumes", ["poivron", "poivrons"], 1.90),
+            Ingredient("Coulis de tomates", "100g", "Épicerie salée", ["coulis", "tomate"], 0.80),
+            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
         ],
-        instructions_brief="Râper la courgette à la poêle 3 min, battre les œufs avec les morceaux de mozzarella, cuire 4 min et servir.",
+        instructions_brief="Saisir poulet et poivrons en lamelles, lier avec 2 c. à soupe de coulis, servir sur riz.",
         steps=[
-            "Fais bouillir 1,5 L d'eau salée et cuis les penne 10 à 11 min.",
-            "Râpe la courgette (ou coupe-la en tout petits dés) et coupe la mozzarella en cubes.",
-            "Fais revenir la courgette 3 min dans une poêle huilée à feu moyen.",
-            "Bats les œufs dans un bol avec sel et poivre, verse-les sur la courgette, ajoute la mozzarella.",
-            "Laisse cuire 4 min à feu doux jusqu'à ce que l'omelette soit prise, plie-la en deux.",
-            "Sers avec les pâtes. Mets la moitié dans un tupperware pour demain midi.",
+            "Fais cuire le riz 10 min dans 300 ml d'eau bouillante salée.",
+            "Coupe le poulet et les poivrons en fines lamelles.",
+            "Saisis le poulet 4 min à feu vif dans une poêle huilée.",
+            "Ajoute les poivrons et poursuis 4 min.",
+            "Verse 2 c. à soupe de coulis, paprika, sel et poivre, mélange 2 min.",
+            "Sers sur le riz et réserve la moitié en tupperware.",
+        ],
+        prep_time_min=12,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=3.1,
+        balanced_summary="Poulet • Poivrons • Riz",
+    ),
+    Recipe(
+        id="poelee_oeufs_champignons_pates",
+        title="Poêlée champignons dorés, œufs & penne",
+        ingredients=[
+            Ingredient("Œufs plein air", "4 pièces", "Crèmerie & Fromages", ["oeuf", "oeufs"], 1.50),
+            Ingredient("Champignons de Paris", "250g", "Fruits & Légumes", ["champignon", "champignons"], 1.80),
+            Ingredient("Pâtes penne (placard)", "180g", "Épicerie salée", ["penne", "pate", "pates"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Faire dorer les champignons, ajouter les œufs et accompagner de pâtes.",
+        steps=[
+            "Cuis les penne 10 min dans l'eau bouillante salée.",
+            "Émince les champignons et fais-les dorer 5 min à feu vif dans une poêle huilée.",
+            "Sale, poivre, puis casse les 4 œufs dans la poêle et cuis 3 à 4 min jusqu'à ce qu'ils soient bien pris.",
+            "Égoutte les pâtes et sers avec la poêlée (réserve la moitié pour le tupperware).",
         ],
         prep_time_min=10,
-        utensils="1 poêle",
-        est_cost_per_portion=2.2,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=1.65,
+        balanced_summary="Œufs • Champignons • Pâtes",
+    ),
+    Recipe(
+        id="thon_tomate_courgettes_penne",
+        title="Penne express au thon, courgettes & sauce tomate",
+        ingredients=[
+            Ingredient("Thon au naturel (boîte)", "160g", "Épicerie salée", ["thon", "poisson"], 2.10),
+            Ingredient("Courgettes", "1 pièce", "Fruits & Légumes", ["courgette", "courgettes"], 0.90),
+            Ingredient("Coulis de tomates", "200g", "Épicerie salée", ["coulis", "tomate"], 1.10),
+            Ingredient("Pâtes penne (placard)", "200g", "Épicerie salée", ["penne", "pate", "pates"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Revenir les courgettes en dés, ajouter thon égoutté et coulis chaud sur les pâtes.",
+        steps=[
+            "Cuis les penne 10 min dans l'eau bouillante salée.",
+            "Coupe la courgette en petits dés et fais-la revenir 5 min à la poêle avec un filet d'huile.",
+            "Ajoute le thon égoutté et le coulis de tomates, sale, poivre et chauffe 3 min.",
+            "Mélange aux pâtes égouttées et garde la moitié en tupperware.",
+        ],
+        prep_time_min=10,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=2.05,
+        balanced_summary="Thon • Courgettes • Pâtes",
+    ),
+    Recipe(
+        id="omelette_courgettes_mozzarella_pates",
+        title="Omelette moelleuse courgettes & mozzarella (sur pâtes)",
+        ingredients=[
+            Ingredient("Œufs plein air", "4 pièces", "Crèmerie & Fromages", ["oeuf", "oeufs"], 1.50),
+            Ingredient("Courgettes", "1 pièce", "Fruits & Légumes", ["courgette", "courgettes"], 0.90),
+            Ingredient("Mozzarella", "1 boule (125g)", "Crèmerie & Fromages", ["mozzarella", "fromage"], 1.80),
+            Ingredient("Pâtes penne (placard)", "160g", "Épicerie salée", ["penne", "pate", "pates"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Revenir la courgette râpée, verser les œufs battus et la mozzarella en dés.",
+        steps=[
+            "Cuis les penne 10 min dans l'eau bouillante salée.",
+            "Coupe la courgette en petits dés (ou râpe-la) et fais-la revenir 3 min dans une poêle huilée.",
+            "Bats les œufs avec sel et poivre, verse dans la poêle et ajoute les cubes de mozzarella.",
+            "Cuis 4 min à feu doux jusqu'à ce que l'omelette soit prise.",
+            "Sers avec les pâtes et garde la moitié en tupperware.",
+        ],
+        prep_time_min=10,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=2.1,
+        balanced_summary="Œufs & Mozzarella • Courgettes • Pâtes",
+    ),
+    Recipe(
+        id="pois_chiches_tomate_riz",
+        title="Poêlée méditerranéenne de pois chiches, brocolis & coulis (sur riz)",
+        ingredients=[
+            Ingredient("Pois chiches en boîte", "265g égouttés", "Épicerie salée", ["pois chiche", "pois chiches"], 1.30),
+            Ingredient("Brocolis frais ou surgelés", "250g", "Fruits & Légumes", ["brocoli", "brocolis"], 1.70),
+            Ingredient("Coulis de tomates", "200g", "Épicerie salée", ["coulis", "tomate"], 1.10),
+            Ingredient("Riz basmati (placard)", "150g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Mijoter pois chiches, fleurettes de brocolis et coulis de tomates 8 min, servir sur riz.",
+        steps=[
+            "Fais bouillir 300 ml d'eau salée et cuis le riz 10 min à couvert.",
+            "Rince les pois chiches égouttés et coupe le brocoli en petites fleurettes.",
+            "Dans une casserole avec 1 c. à soupe d'huile, fais revenir les brocolis 4 min.",
+            "Ajoute les pois chiches et le coulis, sale, poivre et laisse mijoter 6 min à feu doux.",
+            "Sers sur le riz et mets la moitié en tupperware.",
+        ],
+        prep_time_min=12,
+        utensils="1 casserole",
+        est_cost_per_portion=2.05,
+        balanced_summary="Pois chiches • Brocolis • Riz",
     ),
 ]
 
@@ -407,81 +430,255 @@ ALL_WEEK_PAIRS: List[Tuple[str, str]] = [
 
 
 class MealPlanner:
-    """Orchestrateur intelligent de planning de repas alimenté par Gemini LLM."""
+    """Orchestrateur de planning V2 connecté à SQLite et Gemini 2.5 Flash."""
 
     MODEL_NAME = "gemini-2.5-flash"
 
     def __init__(
         self,
-        promotions: Optional[List[Dict[str, Any]]] = None,
+        db: Optional[RepasDB] = None,
         api_key: Optional[str] = None,
+        client: Any = None,
     ):
-        """Initialise le planificateur avec les promotions et le client Gemini."""
-        self.promotions = promotions or []
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-
-        # Vérification si la clé est un placeholder factice ou absente
+        self.db = db or RepasDB(":memory:")
+        self.api_key = os.getenv("GEMINI_API_KEY") if api_key is None else api_key
         if self.api_key in (None, "", "your_gemini_api_key_here"):
             self.api_key = None
-            self.client = None
-        elif GENAI_AVAILABLE:
+
+        if client is not None:
+            self.client = client
+        elif self.api_key and GENAI_AVAILABLE:
             try:
                 self.client = genai.Client(api_key=self.api_key)
-                logger.info("Client Gemini initialisé avec succès (%s)", self.MODEL_NAME)
+                logger.info("Client Gemini initialisé (%s)", self.MODEL_NAME)
             except Exception as err:
-                logger.warning("Échec d'initialisation du client Gemini: %s. Utilisation du fallback.", err)
+                logger.warning("Échec d'initialisation Gemini: %s", err)
                 self.client = None
         else:
             self.client = None
 
-    def _build_system_prompt(self) -> str:
-        """Construit le prompt système avec les règles strictes d'organisation étudiante."""
+    # =================================================================
+    # Helpers profil / placard / magasins
+    # =================================================================
+
+    def _get_max_cost(self, profile: Dict[str, str]) -> float:
+        try:
+            val = float(profile.get("max_cost_per_portion", MAX_COST_PER_PORTION_EUR))
+            return val if val > 0 else MAX_COST_PER_PORTION_EUR
+        except (ValueError, TypeError):
+            return MAX_COST_PER_PORTION_EUR
+
+    def _get_max_prep_min(self, profile: Dict[str, str]) -> int:
+        try:
+            val = int(profile.get("max_prep_min", 15))
+            return val if val > 0 else 15
+        except (ValueError, TypeError):
+            return 15
+
+    def detect_requested_store(self, user_text: str) -> Optional[str]:
+        norm = normalize_text(user_text)
+        has_leclerc = "leclerc" in norm
+        has_monoprix = "monoprix" in norm or "monop " in norm
+        if has_leclerc and not has_monoprix:
+            return "leclerc"
+        if has_monoprix and not has_leclerc:
+            return "monoprix"
+        return None
+
+    def _is_pantry_item(self, item_name: str, pantry_items: List[Dict[str, str]]) -> bool:
+        item_norm = normalize_text(item_name)
+        if not item_norm:
+            return False
+        item_tokens = _tokenize(item_name)
+        for p in pantry_items:
+            p_key = p.get("item_key") or normalize_text(p.get("display_name", ""))
+            if not p_key:
+                continue
+            if item_norm == p_key:
+                return True
+            p_tokens = _tokenize(p.get("display_name", ""))
+            if p_tokens and item_tokens and p_tokens <= item_tokens:
+                # Évite que "riz" exclue "chorizo", déjà garanti par les tokens entiers
+                # Évite aussi que "huile" exclue un plat contenant "huile de truffe" ? acceptable pour placard
+                return True
+        return False
+
+    def _enrich_shopping_list(
+        self,
+        raw_items: List[Dict[str, Any]],
+        pantry_items: List[Dict[str, str]],
+        pantry_staples_used: List[str],
+        forced_store: Optional[str] = None,
+    ) -> Tuple[List[ShoppingItem], StoreComparison, List[str]]:
+        """Filtre le placard, associe les vrais prix Leclerc/Monoprix et compare les deux paniers."""
+        deduped: Dict[str, ShoppingItem] = {}
+        staples = list(pantry_staples_used)
+
+        for raw in raw_items:
+            name = (raw.get("name") or "").strip()
+            if not name:
+                continue
+            if self._is_pantry_item(name, pantry_items):
+                clean = name.replace(" (placard)", "")
+                if clean not in staples:
+                    staples.append(clean)
+                continue
+
+            dept = (raw.get("department") or "Épicerie salée").strip()
+            qty = (raw.get("quantity") or "").strip()
+            est = float(raw.get("estimated_price") or 0.0)
+            if est <= 0:
+                est = _DEPT_DEFAULT_PRICE.get(dept, 2.50)
+
+            key = normalize_text(name)
+            if key in deduped:
+                existing = deduped[key]
+                if qty and qty not in existing.quantity:
+                    existing.quantity = f"{existing.quantity} + {qty}" if existing.quantity else qty
+                continue
+
+            rec_leclerc = self.db.find_best_price(name, "leclerc")
+            rec_monoprix = self.db.find_best_price(name, "monoprix")
+
+            if rec_leclerc:
+                p_lec = round(float(rec_leclerc["price"]), 2)
+                s_lec = rec_leclerc["source"]
+                pr_lec = rec_leclerc.get("promo_details") or ""
+            else:
+                p_lec = round(est, 2)
+                s_lec = "estimated"
+                pr_lec = ""
+
+            if rec_monoprix:
+                p_mon = round(float(rec_monoprix["price"]), 2)
+                s_mon = rec_monoprix["source"]
+                pr_mon = rec_monoprix.get("promo_details") or ""
+            else:
+                p_mon = round(est, 2)
+                s_mon = "estimated"
+                pr_mon = ""
+
+            deduped[key] = ShoppingItem(
+                name=name,
+                department=dept,
+                quantity=qty,
+                estimated_price=round(est, 2),
+                price_leclerc=p_lec,
+                source_leclerc=s_lec,
+                promo_leclerc=pr_lec,
+                price_monoprix=p_mon,
+                source_monoprix=s_mon,
+                promo_monoprix=pr_mon,
+            )
+
+        shopping_list = sorted(deduped.values(), key=lambda x: (x.department, x.name.lower()))
+        lec_total = round(sum(i.price_leclerc for i in shopping_list), 2)
+        mon_total = round(sum(i.price_monoprix for i in shopping_list), 2)
+        lec_real = sum(1 for i in shopping_list if i.source_leclerc != "estimated")
+        mon_real = sum(1 for i in shopping_list if i.source_monoprix != "estimated")
+        recommended = "leclerc" if lec_total <= mon_total else "monoprix"
+        if forced_store in VALID_STORES:
+            recommended_display = recommended
+        else:
+            recommended_display = recommended
+
+        comparison = StoreComparison(
+            leclerc_total=lec_total,
+            leclerc_real_count=lec_real,
+            monoprix_total=mon_total,
+            monoprix_real_count=mon_real,
+            total_items=len(shopping_list),
+            recommended_store=recommended_display,
+        )
+        return shopping_list, comparison, staples
+
+    # =================================================================
+    # Prompts Gemini enrichis par SQLite
+    # =================================================================
+
+    def _build_system_prompt(self, profile: Dict[str, str]) -> str:
+        equipment = profile.get("equipment") or "1 poêle, 1 casserole, micro-ondes"
+        max_prep = self._get_max_prep_min(profile)
+        max_cost = self._get_max_cost(profile)
+        dislikes = profile.get("dislikes") or "aucun"
+        prefs = profile.get("preferences") or "aucune préférence particulière"
+
         return (
             "Tu es MealOps, un chef cuisinier expert en logistique et organisation des repas pour un étudiant.\n"
-            "Ta mission est de concevoir un planning de repas sur mesure et la liste de courses Monoprix optimale.\n\n"
+            "Ta mission est de concevoir un planning de repas équilibrés et la liste de courses optimale.\n\n"
+            "PROFIL FIXE DE L'ÉTUDIANT :\n"
+            f"- Matériel disponible : {equipment}\n"
+            f"- Temps de préparation maximum : {max_prep} minutes\n"
+            f"- Budget maximum par repas (1 portion) : {max_cost:.2f} € (soit {max_cost * 2:.2f} € la double portion)\n"
+            f"- Aliments bannis / allergies (INTERDITS) : {dislikes}\n"
+            f"- Préférences / goûts : {prefs}\n\n"
             "RÈGLES LOGISTIQUES STRICTES :\n"
             "1. PÉRIODE & CRÉNEAUX :\n"
-            "   - L'étudiant est présent en appartement du Lundi soir au Vendredi midi.\n"
-            "   - Les duos de repas possibles sont :\n"
-            "     * Duo 0 : Lundi soir & Mardi midi\n"
-            "     * Duo 1 : Mardi soir & Mercredi midi\n"
-            "     * Duo 2 : Mercredi soir & Jeudi midi\n"
-            "     * Duo 3 : Jeudi soir & Vendredi midi\n"
-            "   - Selon la date/heure actuelle (ou l'instruction textuelle), planifie UNIQUEMENT les duos restants jusqu'à Vendredi midi.\n"
-            "     * Ex: Si la requête est faite un Mercredi (ou 'mercredi à vendredi') -> planifie uniquement Mercredi soir & Jeudi midi, puis Jeudi soir & Vendredi midi (Duo 2 et Duo 3).\n"
-            "     * Ex: Si un Jeudi -> planifie uniquement Jeudi soir & Vendredi midi (Duo 3).\n"
-            "     * Ex: Si Lundi ou week-end -> planifie toute la semaine (Duo 0 à 3).\n\n"
-            "2. RÈGLE D'OR DU TUPPERWARE (CRUCIALE) :\n"
+            "   - Présent en appartement du Lundi soir au Vendredi midi.\n"
+            "   - Duos possibles : (Lundi soir, Mardi midi), (Mardi soir, Mercredi midi), (Mercredi soir, Jeudi midi), (Jeudi soir, Vendredi midi).\n"
+            "   - Planifie UNIQUEMENT les duos restants selon la date courante ou la demande explicite.\n"
+            "2. RÈGLE D'OR DU TUPPERWARE :\n"
             "   - L'étudiant ne cuisine JAMAIS le midi.\n"
-            "   - Chaque dîner préparé le soir DOIT obligatoirement être cuisiné en DOUBLE PORTION (1 part pour le soir, 1 part en tupperware pour le lendemain midi).\n"
-            "   - Les déjeuners sont TOUJOURS des tupperwares du dîner précédent (is_cooked=false) ou des restes prêts à réchauffer.\n\n"
-            "3. PRIORITÉ ABSOLUE AUX RESTES ET DENRÉES APPORTÉES :\n"
-            "   - Si l'étudiant mentionne des plats cuisinés (ex: quiche, bocal, poulet rôti) ou des ingrédients (ex: '4 oeufs et 3 oignons'), "
-            "intègre-les en priorité absolue dès le premier créneau pour éviter le gaspillage.\n"
-            "   - Combine intelligemment les ingrédients du message (ex: oeufs + oignons + riz du placard = riz sauté aux oignons & oeufs ou omelette fondante).\n\n"
-            "4. RECETTES ULTRA-SIMPLES ET RAPIDES (< 15 MIN) :\n"
-            "   - Préparation < 15 min.\n"
-            "   - 1 seul ustensile principal (1 poêle ou 1 casserole) pour limiter la vaisselle étudiante.\n"
-            "   - L'étudiant ne sait pas cuisiner : pas de technique avancée, des gestes simples.\n\n"
-            "5. PLACARD & LISTE DE COURSES MONOPRIX :\n"
-            "   - RÈGLE DU PLACARD : L'étudiant a TOUJOURS du riz, des pâtes, du sel, du poivre et de l'huile en réserve chez lui.\n"
-            "   - NE METS JAMAIS le riz ni les pâtes dans shopping_list ! Indique-les dans pantry_staples_used.\n"
-            "   - La liste shopping_list ne contient QUE les ingrédients manquants à acheter chez Monoprix.\n"
-            "   - Si un article correspond à une promotion de la liste fournie, associe-le avec on_promo=true et les détails de réduction.\n"
-            "   - Classe par rayon (Boucherie & Volaille, Poissonnerie, Fruits & Légumes, Crèmerie & Fromages, Épicerie salée...).\n\n"
-            f"6. BUDGET STRICT : chaque repas (une portion) doit coûter environ {MAX_COST_PER_PORTION_EUR:.0f} € MAXIMUM (soit 8 € pour la double portion préparée le soir).\n"
-            "   - Renseigne cost_per_portion_eur pour chaque dîner cuisiné (coût réel des ingrédients à acheter / 2 portions, "
-            "en comptant la part consommée des produits, pas le prix du paquet entier).\n"
-            "   - Privilégie les ingrédients en promotion et les protéines économiques (oeufs, poulet, lentilles, thon, haché).\n"
-            "   - Évite le saumon/poissons chers sauf si la promo le rend réellement abordable (< 4 € / portion).\n\n"
-            "7. RECETTE DÉTAILLÉE OBLIGATOIRE pour chaque dîner cuisiné (is_cooked=true) :\n"
-            "   - recipe_ingredients : liste des ingrédients AVEC quantités pour les 2 portions (inclus riz/pâtes/épices du placard).\n"
-            "   - recipe_steps : 4 à 7 étapes numérotées, très concrètes (feu, durées, quantités d'eau, quand saler, comment savoir que c'est cuit).\n"
-            "   - Pour les tupperwares du midi et les restes, laisse recipe_ingredients et recipe_steps vides.\n"
+            "   - Chaque dîner préparé le soir est cuisiné en DOUBLE PORTION (1 part le soir + 1 part en tupperware le lendemain midi).\n"
+            "   - Les déjeuners ont toujours is_cooked=false.\n"
+            "3. PRIORITÉ ABSOLUE AUX RESTES DU WEEK-END :\n"
+            "   - Intègre en priorité dès le premier créneau les plats et ingrédients mentionnés par l'étudiant.\n"
+            "4. ÉQUILIBRE ALIMENTAIRE OBLIGATOIRE :\n"
+            "   - Chaque dîner cuisiné (is_cooked=true) DOIT inclure : 1 protéine + 1 légume + 1 féculent.\n"
+            "   - Renseigne balanced_summary au format court 'Protéine • Légume • Féculent'.\n"
+            "5. PLACARD & COURSES :\n"
+            "   - Ne mets JAMAIS dans shopping_list un article déjà listé dans le placard de l'étudiant.\n"
+            "   - Liste ces articles utilisés dans pantry_staples_used.\n"
+            "   - Donne dans estimated_price une estimation réaliste en euros (> 0) de chaque produit à acheter.\n"
+            "   - N'INVENTE JAMAIS de promotions : utilise uniquement les promos explicitement fournies.\n"
+            "6. RECETTE DÉTAILLÉE POUR DÉBUTANT :\n"
+            "   - Pour chaque dîner cuisiné (is_cooked=true) : recipe_ingredients (quantités pour 2 portions) et recipe_steps (4 à 7 étapes concrètes : feu, durées, sel/poivre, cuisson).\n"
+            "   - Laisse recipe_ingredients et recipe_steps vides pour les déjeuners/tupperwares et restes.\n"
+        )
+
+    def _format_context_block(self) -> str:
+        pantry = self.db.get_pantry()
+        pantry_text = ", ".join(p["display_name"] for p in pantry) if pantry else "Aucun"
+
+        recent = self.db.get_recent_meals(days=21, limit=12)
+        recent_text = (
+            "\n".join(f"- {m['dish_title']} ({m['cooked_date']})" for m in recent)
+            if recent else "Aucun plat récent enregistré."
+        )
+
+        favs = self.db.get_favorite_meals(limit=10)
+        favs_text = (
+            "\n".join(f"- {m['dish_title']}" for m in favs)
+            if favs else "Aucun favori enregistré."
+        )
+
+        promos = self.db.get_active_promos()
+        promos_text = (
+            "\n".join(
+                f"- [{STORE_LABELS.get(p['store'], p['store'])}] {p['display_name']} : {p['price']:.2f} € ({p['promo_details'] or 'promo'})"
+                for p in promos[:20]
+            )
+            if promos else "Aucune promotion réelle enregistrée."
+        )
+
+        prices = self.db.get_known_prices_summary(limit=40)
+        prices_text = (
+            "\n".join(
+                f"- [{STORE_LABELS.get(p['store'], p['store'])} | {p['source']}] {p['display_name']} : {p['price']:.2f} € {p.get('unit_quantity', '')}".strip()
+                for p in prices
+            )
+            if prices else "Aucun prix réel enregistré en base."
+        )
+
+        return (
+            f"=== PLACARD PERMANENT (NE PAS METTRE EN COURSES) ===\n{pantry_text}\n\n"
+            f"=== REPAS RÉCENTS (À ÉVITER DE RÉPÉTER) ===\n{recent_text}\n\n"
+            f"=== PLATS FAVORIS (À PRIVILÉGIER DE TEMPS EN TEMPS) ===\n{favs_text}\n\n"
+            f"=== PROMOTIONS RÉELLES ACTIVES ===\n{promos_text}\n\n"
+            f"=== PRIX RÉELS ENREGISTRÉS EN BASE ===\n{prices_text}\n"
         )
 
     def _request_gemini_json(self, prompt: str, config: Any) -> Dict[str, Any]:
-        """Envoie un prompt à Gemini et renvoie la réponse JSON décodée."""
         response = self.client.models.generate_content(
             model=self.MODEL_NAME,
             contents=prompt,
@@ -490,9 +687,8 @@ class MealPlanner:
         return json.loads(response.text)
 
     @staticmethod
-    def _find_over_budget_dishes(parsed_data: Dict[str, Any]) -> List[str]:
-        """Liste les dîners cuisinés dont le coût par portion dépasse le budget (avec ~15 % de tolérance)."""
-        limit = MAX_COST_PER_PORTION_EUR * BUDGET_TOLERANCE
+    def _find_over_budget_dishes(parsed_data: Dict[str, Any], max_cost: float) -> List[str]:
+        limit = max_cost * BUDGET_TOLERANCE
         return [
             s.get("dish_title", "?")
             for s in parsed_data.get("schedule", [])
@@ -502,68 +698,57 @@ class MealPlanner:
     def _call_gemini_planner(
         self,
         user_text: str,
+        profile: Dict[str, str],
+        forced_store: Optional[str],
         current_date: Optional[datetime] = None,
     ) -> WeeklyPlan:
-        """Interroge Gemini 2.5 Flash pour générer le planning et la liste en JSON structuré."""
         now = current_date or datetime.now()
         day_names_fr = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
         current_day_str = f"{day_names_fr[now.weekday()]} {now.strftime('%d/%m/%Y %H:%M')}"
-
-        # Résumé des promotions Monoprix disponibles
-        promos_summary = [
-            f"- {p.get('name')} | Rayon: {p.get('department')} | Promo: {p.get('promo_type')} | Prix base: {p.get('base_price')}€"
-            for p in self.promotions[:25]
-        ]
-        promos_text = "\n".join(promos_summary) if promos_summary else "Aucune promotion spécifique fournie."
+        max_cost = self._get_max_cost(profile)
 
         user_prompt = (
             f"=== CONTEXTE ACTUEL ===\n"
-            f"Date et heure courante : {current_day_str} (Jour de la semaine index {now.weekday()})\n\n"
-            f"=== MESSAGE DE L'ÉTUDIANT ===\n"
-            f"\"{user_text}\"\n\n"
-            f"=== STOCKS PERMANENTS DU PLACARD (0€ à acheter) ===\n"
-            f"Riz basmati, Penne / Pâtes de blé dur, Sel, Poivre, Huile de cuisson.\n\n"
-            f"=== PROMOTIONS ACTIVES CHEZ MONOPRIX ===\n"
-            f"{promos_text}\n\n"
-            f"Mission : Génère le planning complet jusqu'à Vendredi midi et la liste de courses optimisée."
+            f"Date et heure : {current_day_str} (weekday index {now.weekday()})\n\n"
+            f"=== MESSAGE DE L'ÉTUDIANT ===\n\"{user_text}\"\n\n"
+            f"{self._format_context_block()}\n"
+            f"Mission : Génère le planning équilibré (1 protéine + 1 légume + 1 féculent par dîner) et la liste de courses."
         )
 
         config = types.GenerateContentConfig(
-            system_instruction=self._build_system_prompt(),
+            system_instruction=self._build_system_prompt(profile),
             response_mime_type="application/json",
             response_schema=GeminiPlanResponseSchema,
-            temperature=0.2,
+            temperature=0.25,
         )
 
-        logger.info("Envoi de la requête à %s...", self.MODEL_NAME)
         parsed_data = self._request_gemini_json(user_prompt, config)
 
-        # Contrôle du budget : si un repas dépasse ~4 € (8 € la double portion), on redemande une version moins chère (1 seul essai)
-        over_budget = self._find_over_budget_dishes(parsed_data)
+        over_budget = self._find_over_budget_dishes(parsed_data, max_cost)
         if over_budget:
-            logger.warning("Repas au-dessus du budget (%s). Nouvelle demande à Gemini.", over_budget)
+            logger.warning("Repas au-dessus du budget (%s). Relance Gemini.", over_budget)
             retry_prompt = (
                 f"{user_prompt}\n\n"
-                f"ATTENTION : ta proposition précédente dépassait le budget de {MAX_COST_PER_PORTION_EUR:.0f} € par repas (8 € par double portion) "
-                f"pour : {', '.join(over_budget)}. Remplace ces plats par des recettes nettement moins chères "
-                f"(oeufs, lentilles, poulet en promo, haché...) et recalcule cost_per_portion_eur."
+                f"ATTENTION : ta proposition dépassait {max_cost:.2f} € / repas pour : {', '.join(over_budget)}. "
+                f"Remplace ces plats par des recettes moins chères (œufs, lentilles, pois chiches, poulet, thon...) "
+                f"en gardant l'équilibre protéine + légume + féculent."
             )
             try:
                 parsed_data = self._request_gemini_json(retry_prompt, config)
             except Exception as err:
-                logger.warning("Seconde tentative Gemini échouée (%s). Conservation de la première réponse.", err)
+                logger.warning("Seconde tentative Gemini échouée (%s).", err)
 
-        # Conversion du schéma JSON vers les dataclasses internes
         schedule = [
             MealSlot(
                 day=s["day"],
                 meal_type=s["meal_type"],
                 dish_title=s["dish_title"],
-                is_cooked=s.get("is_cooked", True),
+                is_cooked=bool(s.get("is_cooked", True)),
                 tupperware_origin=s.get("tupperware_origin"),
                 notes=s.get("notes", ""),
-                prep_time_min=s.get("prep_time_min", 10),
-                utensils=s.get("utensils", "1 poêle"),
+                prep_time_min=int(s.get("prep_time_min") or 10),
+                utensils=s.get("utensils", ""),
+                balanced_summary=s.get("balanced_summary", ""),
                 ingredients=list(s.get("recipe_ingredients") or []),
                 steps=list(s.get("recipe_steps") or []),
                 cost_per_portion=float(s.get("cost_per_portion_eur") or 0.0),
@@ -573,71 +758,54 @@ class MealPlanner:
 
         preparations = [
             PlannedPreparation(
-                slot_name=p["slot_name"],
-                recipe_title=p["recipe_title"],
-                portions=p.get("portions", 2),
-                dinner_day=p["dinner_day"],
-                lunch_day=p["lunch_day"],
-                is_weekend_item=p.get("is_weekend_item", False),
+                slot_name=p.get("slot_name", "Préparation"),
+                recipe_title=p.get("recipe_title", ""),
+                portions=int(p.get("portions") or 2),
+                dinner_day=p.get("dinner_day", ""),
+                lunch_day=p.get("lunch_day", ""),
+                is_weekend_item=bool(p.get("is_weekend_item", False)),
                 source_notes=p.get("source_notes", ""),
-                prep_time_min=p.get("prep_time_min", 10),
-                utensils=p.get("utensils", "1 poêle"),
+                prep_time_min=int(p.get("prep_time_min") or 10),
+                utensils=p.get("utensils", ""),
             )
             for p in parsed_data.get("preparations", [])
         ]
 
-        # Filtrage de sécurité strict : ne JAMAIS inclure de riz ou de pâtes dans la liste de courses
-        shopping_list = []
-        pantry_staples_used = list(parsed_data.get("pantry_staples_used", []))
-
-        for it in parsed_data.get("shopping_list", []):
-            item_name = it.get("name", "")
-            item_norm = _normalize_text(item_name)
-            if any(staple in item_norm for staple in PANTRY_STAPLES_KEYWORDS):
-                clean_name = item_name.replace(" (placard)", "")
-                if clean_name not in pantry_staples_used:
-                    pantry_staples_used.append(clean_name)
-                continue
-
-            shopping_list.append(
-                ShoppingItem(
-                    name=item_name,
-                    department=it.get("department", "Épicerie salée"),
-                    quantity=it.get("quantity", ""),
-                    on_promo=it.get("on_promo", False),
-                    promo_details=it.get("promo_details", ""),
-                    base_price=float(it.get("base_price", 0.0)),
-                )
-            )
-
-        # Identifier les promotions Monoprix réellement mobilisées
-        promos_used = [
-            {"name": item.name, "promo_type": item.promo_details, "department": item.department}
-            for item in shopping_list
-            if item.on_promo
-        ]
-
-        return WeeklyPlan(
-            schedule=schedule,
-            preparations=preparations,
-            shopping_list=sorted(shopping_list, key=lambda x: (x.department, x.name)),
-            weekend_items_used=parsed_data.get("weekend_items_used", []),
-            promotions_used=promos_used,
-            total_estimated_price=round(float(parsed_data.get("total_estimated_price", 0.0)), 2),
-            start_day=parsed_data.get("start_day", "Mercredi soir"),
-            pantry_staples_used=pantry_staples_used,
+        pantry_items = self.db.get_pantry()
+        shopping_list, comparison, staples_used = self._enrich_shopping_list(
+            raw_items=parsed_data.get("shopping_list", []),
+            pantry_items=pantry_items,
+            pantry_staples_used=list(parsed_data.get("pantry_staples_used") or []),
+            forced_store=forced_store,
         )
 
-    # =====================================================================
-    # Moteur de secours local (Fallback déterministe)
-    # =====================================================================
+        selected_store = forced_store if forced_store in VALID_STORES else comparison.recommended_store
+        plan = WeeklyPlan(
+            schedule=schedule,
+            preparations=preparations,
+            shopping_list=shopping_list,
+            weekend_items_used=list(parsed_data.get("weekend_items_used") or []),
+            pantry_staples_used=staples_used,
+            start_day=parsed_data.get("start_day") or (schedule[0].day if schedule else "Lundi soir"),
+            selected_store=selected_store,
+            forced_store=forced_store,
+            comparison=comparison,
+            used_fallback=False,
+            fallback_reason="",
+        )
+        plan.sync_total_for_store(selected_store)
+        return plan
+
+    # =================================================================
+    # Moteur de secours local (honnête, respecte profil & historique)
+    # =================================================================
 
     def detect_start_day_index(
         self,
         user_text: str,
         current_date: Optional[datetime] = None,
     ) -> int:
-        norm_text = _normalize_text(user_text)
+        norm_text = normalize_text(user_text)
         if "mercredi" in norm_text:
             return 2
         if "jeudi" in norm_text:
@@ -646,12 +814,8 @@ class MealPlanner:
             return 1
         if "lundi" in norm_text or "semaine" in norm_text:
             return 0
-
         now = current_date or datetime.now()
-        weekday = now.weekday()
-        if weekday in (0, 1, 2, 3):
-            return weekday
-        return 0
+        return now.weekday() if now.weekday() in (0, 1, 2, 3) else 0
 
     def parse_user_inventory(self, raw_text: str) -> Tuple[List[str], List[str]]:
         clean_text = raw_text
@@ -660,7 +824,7 @@ class MealPlanner:
                 clean_text = clean_text[len(prefix):].strip()
 
         clean_text = re.sub(
-            r"^(ce week[- ]?end j['’]ai\s*:?|j['’]ai\s*:?|ramene\s*:?|voici\s*:?)",
+            r"^(ce week[- ]?end j['’]ai\s*:?|j['’]ai\s*:?|il me reste\s*:?|ramene\s*:?|voici\s*:?)",
             "",
             clean_text,
             flags=re.IGNORECASE,
@@ -679,13 +843,13 @@ class MealPlanner:
             "quiche", "tarte", "tourte", "bocal", "blanquette", "lasagne",
             "lasagnes", "gratin", "soupe", "poulet roti", "plat", "reste",
             "restes", "boeuf bourguignon", "tajine", "curry", "part de",
-            "parts de", "traiteur", "portion"
+            "parts de", "traiteur", "portion",
         ]
-        day_keywords = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "semaine", "partir de"]
+        day_keywords = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "semaine", "partir de", "leclerc", "monoprix"]
 
         for item in cleaned_items:
-            norm = _normalize_text(item)
-            if not norm:
+            norm = normalize_text(item)
+            if not norm or norm in ("rien", "aucun", "rien de special"):
                 continue
             if any(dk in norm for dk in day_keywords) and len(norm.split()) <= 4 and not any(k in norm for k in keywords_ready):
                 continue
@@ -696,80 +860,82 @@ class MealPlanner:
 
         return ready_dishes, raw_ingredients
 
-    def _match_promo_for_ingredient(
-        self, ingredient: Ingredient
-    ) -> Optional[Dict[str, Any]]:
-        ing_norm = _normalize_text(ingredient.name)
-        keywords = sorted(
-            [_normalize_text(k) for k in ingredient.keywords] or [ing_norm],
-            key=len,
-            reverse=True,
-        )
-        for kw in keywords:
-            for promo in self.promotions:
-                p_name = _normalize_text(promo.get("name", ""))
-                if kw in p_name:
-                    return promo
-        return None
+    def _filter_catalog(self, profile: Dict[str, str], excluded_titles: Set[str]) -> List[Recipe]:
+        max_cost = self._get_max_cost(profile)
+        max_prep = self._get_max_prep_min(profile)
+        dislikes_tokens = _tokenize(profile.get("dislikes", ""))
+
+        def is_allowed(r: Recipe, check_recent: bool = True) -> bool:
+            if r.est_cost_per_portion > max_cost * BUDGET_TOLERANCE:
+                return False
+            if r.prep_time_min > max_prep:
+                return False
+            if dislikes_tokens:
+                recipe_text = r.title + " " + " ".join(i.name for i in r.ingredients)
+                if dislikes_tokens & _tokenize(recipe_text):
+                    return False
+            if check_recent and normalize_text(r.title) in excluded_titles:
+                return False
+            return True
+
+        filtered = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=True)]
+        if filtered:
+            return filtered
+        relaxed_recent = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=False)]
+        return relaxed_recent if relaxed_recent else list(RECIPE_CATALOG)
 
     def _score_recipe(
         self,
         recipe: Recipe,
         raw_inventory: List[str],
-        used_recipes_ids: Set[str],
+        used_ids: Set[str],
+        pantry_items: List[Dict[str, str]],
     ) -> float:
-        if recipe.id in used_recipes_ids:
+        if recipe.id in used_ids:
             return -100.0
-        if recipe.est_cost_per_portion > MAX_COST_PER_PORTION_EUR:
-            return -100.0
-
         score = 10.0
-        norm_inventory = [_normalize_text(it) for it in raw_inventory]
+        norm_inv = [normalize_text(it) for it in raw_inventory]
 
         for ing in recipe.ingredients:
-            if any(s in _normalize_text(ing.name) for s in PANTRY_STAPLES_KEYWORDS):
+            if self._is_pantry_item(ing.name, pantry_items):
                 continue
-
-            keywords = [_normalize_text(k) for k in ing.keywords]
-            if any(any(kw in item_inv for kw in keywords) for item_inv in norm_inventory):
+            kws = [normalize_text(k) for k in ing.keywords]
+            if any(any(kw in inv for kw in kws) for inv in norm_inv):
                 score += 15.0
                 continue
-
-            matched_promo = self._match_promo_for_ingredient(ing)
-            if matched_promo:
-                promo_type = matched_promo.get("promo_type", "")
-                if "30" in promo_type:
-                    score += 8.0
-                elif "50" in promo_type:
-                    score += 7.0
-                else:
-                    score += 5.0
-
+            # Bonus si un vrai prix promo ou ticket existe en SQLite
+            for store in VALID_STORES:
+                best = self.db.find_best_price(ing.name, store)
+                if best:
+                    if best["source"] == "promo":
+                        score += 6.0
+                    elif best["source"] == "ticket":
+                        score += 3.0
+                    break
         return score
 
     def _fallback_rule_based_plan(
         self,
         user_text: str,
+        profile: Dict[str, str],
+        forced_store: Optional[str],
+        fallback_reason: str,
         current_date: Optional[datetime] = None,
     ) -> WeeklyPlan:
-        """Génère le planning via l'algorithme heuristique de secours si le LLM n'est pas actif."""
         ready_dishes, raw_inventory = self.parse_user_inventory(user_text)
         start_index = self.detect_start_day_index(user_text, current_date=current_date)
-        active_pairs = ALL_WEEK_PAIRS[start_index:]
+        active_pairs = ALL_WEEK_PAIRS[start_index:] or [ALL_WEEK_PAIRS[-1]]
 
-        if not active_pairs:
-            active_pairs = [ALL_WEEK_PAIRS[-1]]
-
-        start_day_label = active_pairs[0][0]
+        pantry_items = self.db.get_pantry()
+        recent_titles = {normalize_text(m["dish_title"]) for m in self.db.get_recent_meals(days=21)}
+        candidates = self._filter_catalog(profile, recent_titles)
 
         schedule: List[MealSlot] = []
         preparations: List[PlannedPreparation] = []
         weekend_items_used: List[str] = []
-        promotions_used: List[Dict[str, Any]] = []
-        all_required_ingredients: List[Ingredient] = []
+        raw_shopping: List[Dict[str, Any]] = []
         pantry_staples_used: List[str] = []
-        used_recipe_ids: Set[str] = set()
-
+        used_ids: Set[str] = set()
         ready_pool = list(ready_dishes)
         cooking_slots: List[Tuple[str, str]] = []
 
@@ -785,10 +951,9 @@ class MealPlanner:
                         is_cooked=False,
                         notes="À réchauffer en priorité (fraîcheur maximale)",
                         prep_time_min=3,
-                        utensils="Micro-ondes / Casserole",
+                        utensils="Micro-ondes",
                     )
                 )
-
                 if ready_pool:
                     second_dish = ready_pool.pop(0)
                     weekend_items_used.append(second_dish)
@@ -814,7 +979,6 @@ class MealPlanner:
                             prep_time_min=0,
                         )
                     )
-
                 preparations.append(
                     PlannedPreparation(
                         slot_name="Restes",
@@ -831,20 +995,15 @@ class MealPlanner:
             else:
                 cooking_slots.append((dinner_day, lunch_day))
 
+        norm_inventory = [normalize_text(it) for it in raw_inventory]
+
         for dinner_day, lunch_day in cooking_slots:
-            best_recipe: Optional[Recipe] = None
-            best_score = -999.0
-
-            for recipe in RECIPE_CATALOG:
-                score = self._score_recipe(recipe, raw_inventory, used_recipe_ids)
-                if score > best_score:
-                    best_score = score
-                    best_recipe = recipe
-
-            if not best_recipe:
-                best_recipe = RECIPE_CATALOG[0]
-
-            used_recipe_ids.add(best_recipe.id)
+            pool = [r for r in candidates if r.id not in used_ids] or list(RECIPE_CATALOG)
+            best_recipe = max(
+                pool,
+                key=lambda r: self._score_recipe(r, raw_inventory, used_ids, pantry_items),
+            )
+            used_ids.add(best_recipe.id)
 
             schedule.append(
                 MealSlot(
@@ -855,6 +1014,7 @@ class MealPlanner:
                     notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)",
                     prep_time_min=best_recipe.prep_time_min,
                     utensils=best_recipe.utensils,
+                    balanced_summary=best_recipe.balanced_summary,
                     ingredients=[_format_ingredient(i) for i in best_recipe.ingredients],
                     steps=list(best_recipe.steps) or [best_recipe.instructions_brief],
                     cost_per_portion=best_recipe.est_cost_per_portion,
@@ -872,7 +1032,6 @@ class MealPlanner:
                     cost_per_portion=best_recipe.est_cost_per_portion,
                 )
             )
-
             preparations.append(
                 PlannedPreparation(
                     slot_name=f"Préparation {len(preparations) + 1}",
@@ -881,112 +1040,290 @@ class MealPlanner:
                     dinner_day=dinner_day,
                     lunch_day=lunch_day,
                     is_weekend_item=False,
-                    source_notes=f"⏱️ ~{best_recipe.prep_time_min} min | 🍳 {best_recipe.utensils}",
+                    source_notes=f"~{best_recipe.prep_time_min} min | {best_recipe.utensils}",
                     prep_time_min=best_recipe.prep_time_min,
                     utensils=best_recipe.utensils,
                 )
             )
 
-            all_required_ingredients.extend(best_recipe.ingredients)
+            for ing in best_recipe.ingredients:
+                clean_name = ing.name.replace(" (placard)", "")
+                if ing.is_pantry or self._is_pantry_item(clean_name, pantry_items):
+                    if clean_name not in pantry_staples_used:
+                        pantry_staples_used.append(clean_name)
+                    continue
+                kws = [normalize_text(k) for k in ing.keywords] or [normalize_text(clean_name)]
+                brought = False
+                for inv in norm_inventory:
+                    if any(kw in inv for kw in kws):
+                        brought = True
+                        if inv not in weekend_items_used:
+                            weekend_items_used.append(inv)
+                        break
+                if not brought:
+                    raw_shopping.append({
+                        "name": clean_name,
+                        "department": ing.department,
+                        "quantity": ing.quantity,
+                        "estimated_price": ing.estimated_price,
+                    })
 
-        norm_inventory = [_normalize_text(it) for it in raw_inventory]
-        shopping_dict: Dict[str, ShoppingItem] = {}
-        total_price = 0.0
-
-        for ing in all_required_ingredients:
-            ing_norm = _normalize_text(ing.name)
-            kws = [_normalize_text(k) for k in ing.keywords] or [ing_norm]
-
-            is_pantry_staple = any(
-                any(staple in kw for staple in PANTRY_STAPLES_KEYWORDS) for kw in kws
-            ) or any(staple in ing_norm for staple in PANTRY_STAPLES_KEYWORDS)
-
-            if is_pantry_staple:
-                clean_staple_name = ing.name.replace(" (placard)", "")
-                if clean_staple_name not in pantry_staples_used:
-                    pantry_staples_used.append(clean_staple_name)
-                continue
-
-            is_brought = False
-            for inv_item in norm_inventory:
-                if any(kw in inv_item for kw in kws):
-                    is_brought = True
-                    if inv_item not in weekend_items_used:
-                        weekend_items_used.append(inv_item)
-                    break
-
-            if is_brought:
-                continue
-
-            matched_promo = self._match_promo_for_ingredient(ing)
-            if matched_promo:
-                item_name = matched_promo.get("name", ing.name)
-                dept = matched_promo.get("department", ing.department)
-                p_type = matched_promo.get("promo_type", "Promo")
-                b_price = float(matched_promo.get("base_price", 2.50))
-                is_on_promo = True
-            else:
-                item_name = ing.name
-                dept = ing.department
-                p_type = ""
-                b_price = 0.0
-                is_on_promo = False
-
-            key = _normalize_text(item_name)
-            if key in shopping_dict:
-                existing = shopping_dict[key]
-                if ing.quantity and ing.quantity not in existing.quantity:
-                    existing.quantity = f"{existing.quantity} + {ing.quantity}"
-                continue
-
-            if matched_promo and matched_promo not in promotions_used:
-                promotions_used.append(matched_promo)
-                total_price += b_price
-
-            shopping_dict[key] = ShoppingItem(
-                name=item_name,
-                department=dept,
-                quantity=ing.quantity,
-                on_promo=is_on_promo,
-                promo_details=p_type,
-                base_price=b_price,
-            )
-
-        sorted_shopping_list = sorted(
-            shopping_dict.values(),
-            key=lambda item: (item.department, item.name),
+        shopping_list, comparison, staples_used = self._enrich_shopping_list(
+            raw_items=raw_shopping,
+            pantry_items=pantry_items,
+            pantry_staples_used=pantry_staples_used,
+            forced_store=forced_store,
         )
+        selected_store = forced_store if forced_store in VALID_STORES else comparison.recommended_store
 
-        return WeeklyPlan(
+        plan = WeeklyPlan(
             schedule=schedule,
             preparations=preparations,
-            shopping_list=sorted_shopping_list,
+            shopping_list=shopping_list,
             weekend_items_used=weekend_items_used,
-            promotions_used=promotions_used,
-            total_estimated_price=round(total_price, 2),
-            start_day=start_day_label,
-            pantry_staples_used=pantry_staples_used,
+            pantry_staples_used=staples_used,
+            start_day=active_pairs[0][0],
+            selected_store=selected_store,
+            forced_store=forced_store,
+            comparison=comparison,
+            used_fallback=True,
+            fallback_reason=fallback_reason,
         )
+        plan.sync_total_for_store(selected_store)
+        return plan
 
-    # =====================================================================
-    # Point d'entrée principal : build_plan
-    # =====================================================================
+    # =================================================================
+    # API publique : build_plan & swap_day
+    # =================================================================
 
     def build_plan(
         self,
         user_text: str,
         current_date: Optional[datetime] = None,
+        store_override: Optional[str] = None,
     ) -> WeeklyPlan:
-        """Génère le planning des repas via Gemini 2.5 Flash (ou fallback si indisponible)."""
+        profile = self.db.get_profile()
+        forced_store = store_override if store_override in VALID_STORES else self.detect_requested_store(user_text)
+        if not forced_store:
+            default_store = profile.get("default_store", "auto")
+            if default_store in VALID_STORES:
+                forced_store = default_store
+
+        fallback_reason = ""
         if self.client:
             try:
-                logger.info("Génération du planning via Gemini (%s)...", self.MODEL_NAME)
-                return self._call_gemini_planner(user_text, current_date=current_date)
-            except Exception as exc:
-                logger.warning(
-                    "L'appel à Gemini LLM a échoué (%s). Bascule sur le moteur heuristique de secours.",
-                    exc,
+                return self._call_gemini_planner(
+                    user_text=user_text,
+                    profile=profile,
+                    forced_store=forced_store,
+                    current_date=current_date,
                 )
+            except Exception as exc:
+                fallback_reason = f"Erreur Gemini ({type(exc).__name__}: {str(exc)[:120]})"
+                logger.warning("%s — bascule sur le moteur local.", fallback_reason)
+        else:
+            fallback_reason = "GEMINI_API_KEY absente ou non configurée"
 
-        logger.info("Génération du planning via le moteur local.")
-        return self._fallback_rule_based_plan(user_text, current_date=current_date)
+        return self._fallback_rule_based_plan(
+            user_text=user_text,
+            profile=profile,
+            forced_store=forced_store,
+            fallback_reason=fallback_reason,
+            current_date=current_date,
+        )
+
+    def _ingredients_from_slots(self, schedule: List[MealSlot]) -> List[Dict[str, Any]]:
+        """Reconstruit une liste brute d'ingrédients à partir des dîners cuisinés d'un planning."""
+        raw_items: List[Dict[str, Any]] = []
+        for slot in schedule:
+            if not slot.is_cooked:
+                continue
+            for line in slot.ingredients:
+                if "—" in line:
+                    name, qty = line.split("—", 1)
+                elif " - " in line:
+                    name, qty = line.split(" - ", 1)
+                else:
+                    name, qty = line, ""
+                name = name.strip()
+                if not name:
+                    continue
+                raw_items.append({
+                    "name": name,
+                    "quantity": qty.strip(),
+                    "department": self._guess_department(name),
+                    "estimated_price": _DEPT_DEFAULT_PRICE.get(self._guess_department(name), 2.50),
+                })
+        return raw_items
+
+    @staticmethod
+    def _guess_department(name: str) -> str:
+        norm = normalize_text(name)
+        if any(k in norm for k in ("poulet", "boeuf", "steak", "dinde", "jambon", "lardon", "porc", "saucisse")):
+            return "Boucherie & Volaille"
+        if any(k in norm for k in ("saumon", "cabillaud", "thon", "poisson", "crevette", "sardine")):
+            return "Poissonnerie"
+        if any(k in norm for k in ("courgette", "tomate", "carotte", "poivron", "oignon", "brocoli", "epinard", "champignon", "salade", "poireau")):
+            return "Fruits & Légumes"
+        if any(k in norm for k in ("oeuf", "creme", "mozzarella", "fromage", "lait", "beurre", "yaourt", "emmental", "feta")):
+            return "Crèmerie & Fromages"
+        return "Épicerie salée"
+
+    def swap_day(self, plan: WeeklyPlan, dinner_day: str, reason: str = "") -> WeeklyPlan:
+        """Remplace uniquement un duo (dîner + tupperware lendemain) en conservant les autres jours."""
+        lunch_day = next((l for d, l in ALL_WEEK_PAIRS if d == dinner_day), None)
+        if not lunch_day:
+            raise ValueError(f"Jour inconnu : {dinner_day!r}")
+
+        profile = self.db.get_profile()
+        other_titles = [
+            s.dish_title for s in plan.schedule
+            if s.is_cooked and s.day != dinner_day
+        ]
+        old_slot = next((s for s in plan.schedule if s.day == dinner_day), None)
+        old_title = old_slot.dish_title if old_slot else ""
+
+        new_dinner: Optional[MealSlot] = None
+        new_lunch: Optional[MealSlot] = None
+        staples_added: List[str] = []
+
+        if self.client:
+            try:
+                reason_block = f"Contrainte / envie de l'utilisateur : \"{reason.strip()}\"" if reason.strip() else "Propose une alternative variée et équilibrée."
+                prompt = (
+                    f"Remplace UNIQUEMENT le duo ({dinner_day}, {lunch_day}).\n"
+                    f"Ancien plat à remplacer : {old_title}\n"
+                    f"Autres plats DÉJÀ prévus cette semaine (à ne pas dupliquer) : {', '.join(other_titles) or 'aucun'}\n"
+                    f"{reason_block}\n\n"
+                    f"{self._format_context_block()}"
+                )
+                config = types.GenerateContentConfig(
+                    system_instruction=self._build_system_prompt(profile),
+                    response_mime_type="application/json",
+                    response_schema=GeminiSwapDaySchema,
+                    temperature=0.4,
+                )
+                data = self._request_gemini_json(prompt, config)
+                d_raw = data["dinner"]
+                l_raw = data["lunch"]
+                new_dinner = MealSlot(
+                    day=dinner_day,
+                    meal_type="Dîner",
+                    dish_title=d_raw["dish_title"],
+                    is_cooked=True,
+                    notes=d_raw.get("notes") or "Cuisiner en DOUBLE portion (tupperware demain midi)",
+                    prep_time_min=int(d_raw.get("prep_time_min") or 10),
+                    utensils=d_raw.get("utensils", ""),
+                    balanced_summary=d_raw.get("balanced_summary", ""),
+                    ingredients=list(d_raw.get("recipe_ingredients") or []),
+                    steps=list(d_raw.get("recipe_steps") or []),
+                    cost_per_portion=float(d_raw.get("cost_per_portion_eur") or 0.0),
+                )
+                new_lunch = MealSlot(
+                    day=lunch_day,
+                    meal_type="Déjeuner",
+                    dish_title=l_raw.get("dish_title") or f"Tupperware : {new_dinner.dish_title}",
+                    is_cooked=False,
+                    tupperware_origin=dinner_day,
+                    notes=l_raw.get("notes") or "Reste de la veille en tupperware — 0 min de cuisine le midi",
+                    prep_time_min=0,
+                    cost_per_portion=new_dinner.cost_per_portion,
+                )
+                staples_added = list(data.get("pantry_staples_used") or [])
+            except Exception as exc:
+                logger.warning("swap_day Gemini échoué (%s) — repli sur le catalogue local.", exc)
+
+        if new_dinner is None or new_lunch is None:
+            avoid = {normalize_text(t) for t in other_titles + [old_title]}
+            reason_tokens = _tokenize(reason)
+            candidates = self._filter_catalog(profile, avoid)
+            if reason_tokens and ("sans" in normalize_text(reason)):
+                candidates = [
+                    r for r in candidates
+                    if not (reason_tokens & _tokenize(r.title + " " + " ".join(i.name for i in r.ingredients)))
+                ] or candidates
+            chosen = candidates[0]
+            new_dinner = MealSlot(
+                day=dinner_day,
+                meal_type="Dîner",
+                dish_title=chosen.title,
+                is_cooked=True,
+                notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)",
+                prep_time_min=chosen.prep_time_min,
+                utensils=chosen.utensils,
+                balanced_summary=chosen.balanced_summary,
+                ingredients=[_format_ingredient(i) for i in chosen.ingredients],
+                steps=list(chosen.steps),
+                cost_per_portion=chosen.est_cost_per_portion,
+            )
+            new_lunch = MealSlot(
+                day=lunch_day,
+                meal_type="Déjeuner",
+                dish_title=f"Tupperware : {chosen.title}",
+                is_cooked=False,
+                tupperware_origin=dinner_day,
+                notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
+                prep_time_min=0,
+                cost_per_portion=chosen.est_cost_per_portion,
+            )
+
+        new_schedule: List[MealSlot] = []
+        for s in plan.schedule:
+            if s.day == dinner_day:
+                new_schedule.append(new_dinner)
+            elif s.day == lunch_day:
+                new_schedule.append(new_lunch)
+            else:
+                new_schedule.append(s)
+
+        new_preparations: List[PlannedPreparation] = []
+        for p in plan.preparations:
+            if p.dinner_day == dinner_day:
+                new_preparations.append(
+                    PlannedPreparation(
+                        slot_name=p.slot_name,
+                        recipe_title=new_dinner.dish_title,
+                        portions=2,
+                        dinner_day=dinner_day,
+                        lunch_day=lunch_day,
+                        is_weekend_item=False,
+                        source_notes=f"~{new_dinner.prep_time_min} min | {new_dinner.utensils}",
+                        prep_time_min=new_dinner.prep_time_min,
+                        utensils=new_dinner.utensils,
+                    )
+                )
+            else:
+                new_preparations.append(p)
+
+        # Recalcul complet des courses depuis les dîners conservés + le nouveau plat
+        pantry_items = self.db.get_pantry()
+        raw_items = self._ingredients_from_slots(new_schedule)
+        # Filtre les ingrédients déjà déclarés dans weekend_items_used
+        weekend_norm = [normalize_text(w) for w in plan.weekend_items_used]
+        filtered_raw = [
+            it for it in raw_items
+            if not any(normalize_text(it["name"]) in w or w in normalize_text(it["name"]) for w in weekend_norm if len(w) >= 3)
+        ]
+
+        shopping_list, comparison, staples_used = self._enrich_shopping_list(
+            raw_items=filtered_raw,
+            pantry_items=pantry_items,
+            pantry_staples_used=list(dict.fromkeys(plan.pantry_staples_used + staples_added)),
+            forced_store=plan.forced_store,
+        )
+
+        updated = WeeklyPlan(
+            schedule=new_schedule,
+            preparations=new_preparations,
+            shopping_list=shopping_list,
+            weekend_items_used=list(plan.weekend_items_used),
+            pantry_staples_used=staples_used,
+            start_day=plan.start_day,
+            selected_store=plan.selected_store,
+            forced_store=plan.forced_store,
+            comparison=comparison,
+            used_fallback=plan.used_fallback,
+            fallback_reason=plan.fallback_reason,
+        )
+        updated.sync_total_for_store(plan.selected_store)
+        return updated
