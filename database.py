@@ -1,10 +1,12 @@
-"""Base de données SQLite persistante pour MealOps V2.
+"""Base de données SQLite persistante pour MealOps V2 (multi-salons / multi-profils).
 
-Stocke :
-- prices : vrais prix E.Leclerc et Monoprix (ticket, promo, open_prices)
-- meal_history : historique des plats validés et favoris
-- profile : profil culinaire, matériel, budget, magasins et préférences
-- pantry : placard permanent configurable (exclu de la liste de courses)
+Architecture :
+- prices : PARTAGÉE entre tous les salons (tickets, promos, open_prices communs)
+- meal_history : CLOISONNÉE par channel_id (historique et favoris propres à chaque personne)
+- profile : CLOISONNÉ par channel_id (budget, matériel, mode de repas, objectifs nutritionnels)
+- pantry : CLOISONNÉ par channel_id (placard permanent propre à chaque personne)
+
+Inclut une migration automatique idempotente et sans perte depuis le schéma mono-salon.
 """
 
 from __future__ import annotations
@@ -46,6 +48,22 @@ DEFAULT_PANTRY_ITEMS: List[Tuple[str, str]] = [
     ("Huile de cuisson", "Épices & Condiments"),
 ]
 
+FANNY_PANTRY_ITEMS: List[Tuple[str, str]] = [
+    ("Riz basmati", "Féculents"),
+    ("Quinoa / Sarrasin", "Féculents"),
+    ("Sel", "Épices & Condiments"),
+    ("Poivre", "Épices & Condiments"),
+    ("Huile d'olive", "Épices & Condiments"),
+]
+
+FANNY_DIETARY_GOALS = (
+    "Limiter le gluten (privilégier riz, quinoa, pommes de terre, sarrasin, pâtes sans gluten) ; "
+    "riche en fer (lentilles, épinards, œufs, bœuf maigre, pois chiches, associer une source de vitamine C "
+    "comme poivron, tomate ou citron pour l'absorption) ; "
+    "déficit calorique (repas rassasiants, riches en protéines et légumes, légers en matières grasses, "
+    "estimer les kcal par portion)"
+)
+
 
 def _resolve_default_db_path() -> str:
     env_path = os.getenv("DB_PATH")
@@ -75,7 +93,6 @@ def _tokenize(text: str) -> Set[str]:
     for tok in norm.split():
         if tok in _STOPWORDS or len(tok) <= 1 or tok.isdigit():
             continue
-        # Légère lemmatisation du pluriel français (ex: courgettes -> courgette)
         if len(tok) > 4 and tok.endswith("s") and not tok.endswith("is"):
             tokens.add(tok[:-1])
         else:
@@ -87,8 +104,12 @@ def _today_iso() -> str:
     return date.today().isoformat()
 
 
-def _default_profile_values() -> Dict[str, str]:
-    return {
+def _default_profile_values(preset: str = "default") -> Dict[str, str]:
+    base = {
+        "owner_name": "Bastien",
+        "meal_mode": "tupperware_x2",
+        "dietary_goals": "",
+        "google_tasks_enabled": "true",
         "equipment": "1 poêle, 1 casserole, micro-ondes",
         "max_prep_min": "15",
         "max_cost_per_portion": "4.0",
@@ -102,6 +123,17 @@ def _default_profile_values() -> Dict[str, str]:
         "weekly_reminder_enabled": "true",
         "weekly_reminder_hour": "19",
     }
+    if preset == "fanny":
+        base.update(
+            {
+                "owner_name": "Fanny",
+                "meal_mode": "dinner_only",
+                "max_cost_per_portion": "5.0",
+                "dietary_goals": FANNY_DIETARY_GOALS,
+                "google_tasks_enabled": "false",
+            }
+        )
+    return base
 
 
 def _normalize_store(store: str) -> str:
@@ -113,11 +145,17 @@ def _normalize_store(store: str) -> str:
     raise ValueError(f"Magasin non supporté : {store!r} (attendu: 'leclerc' ou 'monoprix')")
 
 
-class RepasDB:
-    """Gestionnaire SQLite thread-safe pour la mémoire de MealOps V2."""
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(r["name"]) for r in rows}
 
-    def __init__(self, db_path: Optional[str] = None):
+
+class RepasDB:
+    """Gestionnaire SQLite thread-safe multi-salons pour MealOps V2."""
+
+    def __init__(self, db_path: Optional[str] = None, default_channel_id: str = "default"):
         self.db_path = db_path or _resolve_default_db_path()
+        self.default_channel_id = str(default_channel_id or "default")
         self._is_memory = self.db_path == ":memory:"
         self._lock = threading.RLock()
         self._memory_conn: Optional[sqlite3.Connection] = None
@@ -129,6 +167,9 @@ class RepasDB:
             self._memory_conn.row_factory = sqlite3.Row
 
         self._init_schema()
+
+    def _cid(self, channel_id: Optional[str]) -> str:
+        return str(channel_id) if channel_id is not None and str(channel_id).strip() else self.default_channel_id
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -155,6 +196,7 @@ class RepasDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # 1. Table prices (partagée entre tous les salons)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS prices (
@@ -177,57 +219,142 @@ class RepasDB:
                     ON prices (store, product_key);
                 CREATE INDEX IF NOT EXISTS idx_prices_expires
                     ON prices (expires_at);
-
-                CREATE TABLE IF NOT EXISTS meal_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    dish_title TEXT NOT NULL,
-                    normalized_title TEXT NOT NULL,
-                    cooked_date TEXT NOT NULL,
-                    day_label TEXT DEFAULT '',
-                    cost_per_portion REAL DEFAULT 0.0,
-                    is_favorite INTEGER DEFAULT 0,
-                    ingredients_json TEXT DEFAULT '[]',
-                    steps_json TEXT DEFAULT '[]',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_meal_history_date
-                    ON meal_history (cooked_date DESC);
-
-                CREATE TABLE IF NOT EXISTS profile (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS pantry (
-                    item_key TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    category TEXT DEFAULT 'Placard'
-                );
                 """
             )
 
-            for key, val in _default_profile_values().items():
+            # 2. Migration idempotente de profile
+            profile_cols = _table_columns(conn, "profile")
+            if not profile_cols:
                 conn.execute(
-                    "INSERT OR IGNORE INTO profile (key, value) VALUES (?, ?)",
-                    (key, str(val)),
+                    """
+                    CREATE TABLE profile (
+                        channel_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        PRIMARY KEY (channel_id, key)
+                    )
+                    """
+                )
+            elif "channel_id" not in profile_cols:
+                conn.execute("ALTER TABLE profile RENAME TO profile_legacy")
+                conn.execute(
+                    """
+                    CREATE TABLE profile (
+                        channel_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        PRIMARY KEY (channel_id, key)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO profile (channel_id, key, value) SELECT ?, key, value FROM profile_legacy",
+                    (self.default_channel_id,),
+                )
+                conn.execute("DROP TABLE profile_legacy")
+
+            # 3. Migration idempotente de pantry
+            pantry_cols = _table_columns(conn, "pantry")
+            if not pantry_cols:
+                conn.execute(
+                    """
+                    CREATE TABLE pantry (
+                        channel_id TEXT NOT NULL,
+                        item_key TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        category TEXT DEFAULT 'Placard',
+                        PRIMARY KEY (channel_id, item_key)
+                    )
+                    """
+                )
+            elif "channel_id" not in pantry_cols:
+                conn.execute("ALTER TABLE pantry RENAME TO pantry_legacy")
+                conn.execute(
+                    """
+                    CREATE TABLE pantry (
+                        channel_id TEXT NOT NULL,
+                        item_key TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        category TEXT DEFAULT 'Placard',
+                        PRIMARY KEY (channel_id, item_key)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO pantry (channel_id, item_key, display_name, category) "
+                    "SELECT ?, item_key, display_name, category FROM pantry_legacy",
+                    (self.default_channel_id,),
+                )
+                conn.execute("DROP TABLE pantry_legacy")
+
+            # 4. Migration idempotente de meal_history
+            history_cols = _table_columns(conn, "meal_history")
+            if not history_cols:
+                conn.execute(
+                    """
+                    CREATE TABLE meal_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        channel_id TEXT NOT NULL DEFAULT 'default',
+                        dish_title TEXT NOT NULL,
+                        normalized_title TEXT NOT NULL,
+                        cooked_date TEXT NOT NULL,
+                        day_label TEXT DEFAULT '',
+                        cost_per_portion REAL DEFAULT 0.0,
+                        is_favorite INTEGER DEFAULT 0,
+                        ingredients_json TEXT DEFAULT '[]',
+                        steps_json TEXT DEFAULT '[]',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+            elif "channel_id" not in history_cols:
+                conn.execute(
+                    "ALTER TABLE meal_history ADD COLUMN channel_id TEXT NOT NULL DEFAULT 'default'"
+                )
+                if self.default_channel_id != "default":
+                    conn.execute(
+                        "UPDATE meal_history SET channel_id = ? WHERE channel_id = 'default'",
+                        (self.default_channel_id,),
+                    )
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_meal_history_channel_date "
+                "ON meal_history (channel_id, cooked_date DESC)"
+            )
+
+        self.ensure_channel_initialized(self.default_channel_id, preset="default")
+
+    def ensure_channel_initialized(self, channel_id: str, preset: str = "default") -> None:
+        """Initialise profil et placard d'un salon sans jamais écraser les valeurs existantes."""
+        cid = self._cid(channel_id)
+        defaults = _default_profile_values(preset=preset)
+        pantry_seed = FANNY_PANTRY_ITEMS if preset == "fanny" else DEFAULT_PANTRY_ITEMS
+
+        with self._connect() as conn:
+            for key, val in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO profile (channel_id, key, value) VALUES (?, ?, ?)",
+                    (cid, key, str(val)),
                 )
 
             seeded = conn.execute(
-                "SELECT value FROM profile WHERE key = 'pantry_seeded'"
+                "SELECT value FROM profile WHERE channel_id = ? AND key = 'pantry_seeded'",
+                (cid,),
             ).fetchone()
             if not seeded:
-                for display_name, category in DEFAULT_PANTRY_ITEMS:
+                for display_name, category in pantry_seed:
                     conn.execute(
-                        "INSERT OR IGNORE INTO pantry (item_key, display_name, category) VALUES (?, ?, ?)",
-                        (normalize_text(display_name), display_name, category),
+                        "INSERT OR IGNORE INTO pantry (channel_id, item_key, display_name, category) "
+                        "VALUES (?, ?, ?, ?)",
+                        (cid, normalize_text(display_name), display_name, category),
                     )
                 conn.execute(
-                    "INSERT OR REPLACE INTO profile (key, value) VALUES ('pantry_seeded', '1')"
+                    "INSERT OR REPLACE INTO profile (channel_id, key, value) VALUES (?, 'pantry_seeded', '1')",
+                    (cid,),
                 )
 
     # =================================================================
-    # Prix (E.Leclerc & Monoprix)
+    # Prix (partagés entre tous les salons)
     # =================================================================
 
     def upsert_price(
@@ -341,7 +468,6 @@ class RepasDB:
             if cur.rowcount > 0:
                 return cur.rowcount
 
-            # Fallback non ambigu : uniquement si une seule product_key contient la requête
             if norm_store:
                 rows = conn.execute(
                     "SELECT DISTINCT product_key FROM prices WHERE store = ? AND product_key LIKE ?",
@@ -419,18 +545,15 @@ class RepasDB:
 
             src_prio = SOURCE_PRIORITY.get(r["source"], 9)
             obs = r["observed_at"] or ""
-            # Priorité : promo (0) > ticket (1) > open_prices (2), puis meilleur score, puis date la plus récente
             rank = (src_prio, -round(score, 4), obs)
             if best_rank is None:
                 best_rank = rank
                 best_row = dict(r)
-            else:
-                # Compare src_prio ascending, score descending, observed_at descending
-                if (rank[0], rank[1]) < (best_rank[0], best_rank[1]) or (
-                    (rank[0], rank[1]) == (best_rank[0], best_rank[1]) and rank[2] > best_rank[2]
-                ):
-                    best_rank = rank
-                    best_row = dict(r)
+            elif (rank[0], rank[1]) < (best_rank[0], best_rank[1]) or (
+                (rank[0], rank[1]) == (best_rank[0], best_rank[1]) and rank[2] > best_rank[2]
+            ):
+                best_rank = rank
+                best_row = dict(r)
 
         return best_row
 
@@ -570,8 +693,39 @@ class RepasDB:
                     stats["by_store"][s][src] += cnt
         return stats
 
+    def get_store_sync_targets(self) -> Dict[str, Tuple[str, str, str]]:
+        """Retourne (channel_id, city, location_id) pour chaque enseigne afin de synchroniser Open Prices."""
+        targets: Dict[str, Tuple[str, str, str]] = {}
+        with self._connect() as conn:
+            for store in VALID_STORES:
+                city_key = f"{store}_city"
+                loc_key = f"{store}_location_id"
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, key, value
+                    FROM profile
+                    WHERE key IN (?, ?)
+                    ORDER BY CASE WHEN channel_id = ? THEN 0 ELSE 1 END, channel_id ASC
+                    """,
+                    (city_key, loc_key, self.default_channel_id),
+                ).fetchall()
+
+                by_ch: Dict[str, Dict[str, str]] = {}
+                for r in rows:
+                    by_ch.setdefault(r["channel_id"], {})[r["key"]] = r["value"]
+
+                chosen = (self.default_channel_id, "", "")
+                for ch_id, vals in by_ch.items():
+                    city = (vals.get(city_key) or "").strip()
+                    loc_id = (vals.get(loc_key) or "").strip()
+                    if city or loc_id:
+                        chosen = (ch_id, city, loc_id)
+                        break
+                targets[store] = chosen
+        return targets
+
     # =================================================================
-    # Historique des repas & favoris
+    # Historique des repas & favoris (cloisonné par salon)
     # =================================================================
 
     def add_meal_history(
@@ -583,7 +737,9 @@ class RepasDB:
         steps: Optional[List[str]] = None,
         is_favorite: bool = False,
         cooked_date: Optional[str] = None,
+        channel_id: Optional[str] = None,
     ) -> int:
+        cid = self._cid(channel_id)
         clean_title = dish_title.strip()
         norm_title = normalize_text(clean_title)
         c_date = cooked_date or _today_iso()
@@ -593,11 +749,12 @@ class RepasDB:
             cur = conn.execute(
                 """
                 INSERT INTO meal_history (
-                    dish_title, normalized_title, cooked_date, day_label,
+                    channel_id, dish_title, normalized_title, cooked_date, day_label,
                     cost_per_portion, is_favorite, ingredients_json, steps_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    cid,
                     clean_title,
                     norm_title,
                     c_date,
@@ -611,17 +768,23 @@ class RepasDB:
             )
             return int(cur.lastrowid)
 
-    def get_recent_meals(self, days: int = 21, limit: int = 15) -> List[Dict[str, Any]]:
+    def get_recent_meals(
+        self,
+        days: int = 21,
+        limit: int = 15,
+        channel_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        cid = self._cid(channel_id)
         cutoff = (date.today() - timedelta(days=days)).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM meal_history
-                WHERE cooked_date >= ?
+                WHERE channel_id = ? AND cooked_date >= ?
                 ORDER BY cooked_date DESC, id DESC
                 LIMIT ?
                 """,
-                (cutoff, limit),
+                (cid, cutoff, limit),
             ).fetchall()
         result: List[Dict[str, Any]] = []
         for r in rows:
@@ -632,16 +795,21 @@ class RepasDB:
             result.append(d)
         return result
 
-    def get_favorite_meals(self, limit: int = 15) -> List[Dict[str, Any]]:
+    def get_favorite_meals(
+        self,
+        limit: int = 15,
+        channel_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        cid = self._cid(channel_id)
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM meal_history
-                WHERE is_favorite = 1
+                WHERE channel_id = ? AND is_favorite = 1
                 ORDER BY cooked_date DESC, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (cid, limit),
             ).fetchall()
         seen: Set[str] = set()
         result: List[Dict[str, Any]] = []
@@ -656,7 +824,8 @@ class RepasDB:
             result.append(d)
         return result
 
-    def toggle_favorite(self, dish_title: str) -> bool:
+    def toggle_favorite(self, dish_title: str, channel_id: Optional[str] = None) -> bool:
+        cid = self._cid(channel_id)
         norm_title = normalize_text(dish_title)
         if not norm_title:
             return False
@@ -664,10 +833,10 @@ class RepasDB:
             row = conn.execute(
                 """
                 SELECT id, is_favorite FROM meal_history
-                WHERE normalized_title = ?
+                WHERE channel_id = ? AND normalized_title = ?
                 ORDER BY id DESC LIMIT 1
                 """,
-                (norm_title,),
+                (cid, norm_title),
             ).fetchone()
             if row is not None:
                 new_val = 0 if row["is_favorite"] else 1
@@ -676,39 +845,62 @@ class RepasDB:
                     (new_val, row["id"]),
                 )
                 return bool(new_val)
-        self.add_meal_history(dish_title=dish_title, is_favorite=True)
+        self.add_meal_history(dish_title=dish_title, is_favorite=True, channel_id=cid)
         return True
 
     # =================================================================
-    # Profil utilisateur
+    # Profil utilisateur (cloisonné par salon)
     # =================================================================
 
-    def get_profile(self) -> Dict[str, str]:
+    def get_profile(self, channel_id: Optional[str] = None) -> Dict[str, str]:
+        cid = self._cid(channel_id)
         with self._connect() as conn:
-            rows = conn.execute("SELECT key, value FROM profile").fetchall()
+            rows = conn.execute(
+                "SELECT key, value FROM profile WHERE channel_id = ?",
+                (cid,),
+            ).fetchall()
         profile = {r["key"]: r["value"] for r in rows}
         profile.pop("pantry_seeded", None)
         return profile
 
-    def set_profile_field(self, key: str, value: str) -> None:
+    def set_profile_field(
+        self,
+        key: str,
+        value: str,
+        channel_id: Optional[str] = None,
+    ) -> None:
+        cid = self._cid(channel_id)
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO profile (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key.strip(), str(value).strip()),
+                """
+                INSERT INTO profile (channel_id, key, value)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_id, key) DO UPDATE SET value = excluded.value
+                """,
+                (cid, key.strip(), str(value).strip()),
             )
 
     # =================================================================
-    # Placard configurable
+    # Placard configurable (cloisonné par salon)
     # =================================================================
 
-    def get_pantry(self) -> List[Dict[str, str]]:
+    def get_pantry(self, channel_id: Optional[str] = None) -> List[Dict[str, str]]:
+        cid = self._cid(channel_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT item_key, display_name, category FROM pantry ORDER BY category ASC, display_name ASC"
+                "SELECT item_key, display_name, category FROM pantry "
+                "WHERE channel_id = ? ORDER BY category ASC, display_name ASC",
+                (cid,),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def add_pantry_item(self, display_name: str, category: str = "Placard") -> None:
+    def add_pantry_item(
+        self,
+        display_name: str,
+        category: str = "Placard",
+        channel_id: Optional[str] = None,
+    ) -> None:
+        cid = self._cid(channel_id)
         clean = display_name.strip()
         key = normalize_text(clean)
         if not key:
@@ -716,26 +908,36 @@ class RepasDB:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO pantry (item_key, display_name, category)
-                VALUES (?, ?, ?)
-                ON CONFLICT(item_key) DO UPDATE SET
+                INSERT INTO pantry (channel_id, item_key, display_name, category)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(channel_id, item_key) DO UPDATE SET
                     display_name = excluded.display_name,
                     category = excluded.category
                 """,
-                (key, clean, (category or "Placard").strip()),
+                (cid, key, clean, (category or "Placard").strip()),
             )
 
-    def remove_pantry_item(self, name: str) -> bool:
+    def remove_pantry_item(self, name: str, channel_id: Optional[str] = None) -> bool:
+        cid = self._cid(channel_id)
         key = normalize_text(name)
         if not key:
             return False
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM pantry WHERE item_key = ?", (key,))
+            cur = conn.execute(
+                "DELETE FROM pantry WHERE channel_id = ? AND item_key = ?",
+                (cid, key),
+            )
             if cur.rowcount > 0:
                 return True
-            rows = conn.execute("SELECT item_key FROM pantry").fetchall()
+            rows = conn.execute(
+                "SELECT item_key FROM pantry WHERE channel_id = ?",
+                (cid,),
+            ).fetchall()
             for r in rows:
                 if key in r["item_key"]:
-                    conn.execute("DELETE FROM pantry WHERE item_key = ?", (r["item_key"],))
+                    conn.execute(
+                        "DELETE FROM pantry WHERE channel_id = ? AND item_key = ?",
+                        (cid, r["item_key"]),
+                    )
                     return True
         return False

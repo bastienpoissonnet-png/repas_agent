@@ -87,6 +87,10 @@ class MealSlotSchema(BaseModel):
         default=0.0,
         description="Coût estimé d'UNE portion en euros (≤ budget max, soit 2x ce montant pour la double portion)",
     )
+    estimated_kcal_per_portion: int = Field(
+        default=0,
+        description="Estimation kcal d'UNE portion si suivi calorique / déficit calorique demandé, sinon 0",
+    )
 
 
 class PlannedPreparationSchema(BaseModel):
@@ -152,6 +156,9 @@ class Recipe:
     utensils: str = "1 poêle"
     est_cost_per_portion: float = 3.0
     balanced_summary: str = ""
+    contains_gluten: bool = False
+    iron_rich: bool = False
+    est_kcal: int = 500
 
 
 def _format_ingredient(ing: Ingredient) -> str:
@@ -173,6 +180,8 @@ class MealSlot:
     ingredients: List[str] = field(default_factory=list)
     steps: List[str] = field(default_factory=list)
     cost_per_portion: float = 0.0
+    estimated_kcal: int = 0
+    portions: int = 2
 
 
 @dataclass
@@ -266,6 +275,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=3.0,
         balanced_summary="Poulet • Courgettes • Riz",
+        contains_gluten=False,
+        iron_rich=False,
+        est_kcal=490,
     ),
     Recipe(
         id="penne_hache_tomates",
@@ -288,6 +300,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=2.65,
         balanced_summary="Bœuf haché • Carottes • Pâtes",
+        contains_gluten=True,
+        iron_rich=True,
+        est_kcal=560,
     ),
     Recipe(
         id="dahl_lentilles_epinards_riz",
@@ -310,6 +325,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 casserole",
         est_cost_per_portion=2.0,
         balanced_summary="Lentilles corail • Épinards • Riz",
+        contains_gluten=False,
+        iron_rich=True,
+        est_kcal=480,
     ),
     Recipe(
         id="fajita_bowl_poulet_poivrons",
@@ -333,6 +351,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=3.1,
         balanced_summary="Poulet • Poivrons • Riz",
+        contains_gluten=False,
+        iron_rich=False,
+        est_kcal=470,
     ),
     Recipe(
         id="poelee_oeufs_champignons_pates",
@@ -353,6 +374,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=1.65,
         balanced_summary="Œufs • Champignons • Pâtes",
+        contains_gluten=True,
+        iron_rich=True,
+        est_kcal=510,
     ),
     Recipe(
         id="thon_tomate_courgettes_penne",
@@ -374,6 +398,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=2.05,
         balanced_summary="Thon • Courgettes • Pâtes",
+        contains_gluten=True,
+        iron_rich=False,
+        est_kcal=520,
     ),
     Recipe(
         id="omelette_courgettes_mozzarella_pates",
@@ -396,6 +423,9 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 poêle, 1 casserole",
         est_cost_per_portion=2.1,
         balanced_summary="Œufs & Mozzarella • Courgettes • Pâtes",
+        contains_gluten=True,
+        iron_rich=False,
+        est_kcal=540,
     ),
     Recipe(
         id="pois_chiches_tomate_riz",
@@ -418,6 +448,82 @@ RECIPE_CATALOG: List[Recipe] = [
         utensils="1 casserole",
         est_cost_per_portion=2.05,
         balanced_summary="Pois chiches • Brocolis • Riz",
+        contains_gluten=False,
+        iron_rich=True,
+        est_kcal=450,
+    ),
+    Recipe(
+        id="boeuf_epinards_poivrons_riz",
+        title="Poêlée bœuf maigre 5%, épinards, poivrons & riz (riche en fer)",
+        ingredients=[
+            Ingredient("Steaks hachés 5% MG", "2 pièces (200g)", "Boucherie & Volaille", ["boeuf", "steak", "hache"], 3.50),
+            Ingredient("Épinards frais ou surgelés", "200g", "Fruits & Légumes", ["epinard", "epinards"], 1.50),
+            Ingredient("Poivron rouge", "1 pièce", "Fruits & Légumes", ["poivron", "poivrons"], 1.10),
+            Ingredient("Riz basmati (placard)", "120g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Dorer le bœuf haché avec poivron rouge (vitamine C) et épinards, servir sur riz.",
+        steps=[
+            "Cuis le riz 10 min dans l'eau bouillante salée.",
+            "Coupe le poivron en petits dés et fais-le revenir 4 min dans une poêle huilée (1 c. à café d'huile).",
+            "Ajoute les steaks hachés émiettés et cuis 4 min jusqu'à coloration.",
+            "Ajoute les épinards, sale, poivre et mélange 3 min.",
+            "Sers avec le riz.",
+        ],
+        prep_time_min=12,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=3.05,
+        balanced_summary="Bœuf 5% • Épinards & Poivron (Vit. C) • Riz",
+        contains_gluten=False,
+        iron_rich=True,
+        est_kcal=460,
+    ),
+    Recipe(
+        id="oeufs_lentilles_tomates_quinoa",
+        title="Bowl tiède lentilles vertes, tomates cerises, œufs & quinoa",
+        ingredients=[
+            Ingredient("Lentilles vertes en boîte", "265g égouttées", "Épicerie salée", ["lentille", "lentilles"], 1.25),
+            Ingredient("Œufs plein air", "4 pièces", "Crèmerie & Fromages", ["oeuf", "oeufs"], 1.50),
+            Ingredient("Tomates cerises", "200g", "Fruits & Légumes", ["tomate", "tomates"], 1.60),
+            Ingredient("Quinoa / Sarrasin (placard)", "100g", "Épicerie salée", ["quinoa", "sarrasin"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Cuire quinoa et œufs mollets, mélanger lentilles tiédies et tomates cerises (vitamine C).",
+        steps=[
+            "Rince le quinoa et cuis-le 12 min dans 2 fois son volume d'eau salée.",
+            "Cuis les œufs 6 à 7 min dans l'eau bouillante, puis passe-les sous l'eau froide et écale-les.",
+            "Coupe les tomates cerises en deux et réchauffe les lentilles 2 min.",
+            "Assemble quinoa, lentilles, tomates cerises et œufs coupés en deux. Un filet de citron, sel, poivre.",
+        ],
+        prep_time_min=14,
+        utensils="1 casserole",
+        est_cost_per_portion=2.20,
+        balanced_summary="Œufs & Lentilles • Tomates (Vit. C) • Quinoa",
+        contains_gluten=False,
+        iron_rich=True,
+        est_kcal=430,
+    ),
+    Recipe(
+        id="poisson_blanc_courgettes_riz",
+        title="Filet de colin citronné, courgettes poêlées & riz",
+        ingredients=[
+            Ingredient("Filets de colin (surgelé)", "250g", "Surgelés", ["colin", "cabillaud", "poisson"], 2.80),
+            Ingredient("Courgettes", "2 pièces", "Fruits & Légumes", ["courgette", "courgettes"], 1.40),
+            Ingredient("Citron", "1 pièce", "Fruits & Légumes", ["citron"], 0.60),
+            Ingredient("Riz basmati (placard)", "120g", "Épicerie salée", ["riz", "basmati"], 0.0, is_pantry=True),
+        ],
+        instructions_brief="Poêler les filets de colin avec les courgettes et un jus de citron, servir sur riz.",
+        steps=[
+            "Fais bouillir 300 ml d'eau salée et cuis le riz 10 min à couvert.",
+            "Coupe les courgettes en rondelles fines et fais-les revenir 5 min avec 1 c. à café d'huile.",
+            "Ajoute les filets de colin, sale, poivre et cuis 3 min par face.",
+            "Presse le demi-citron dessus en fin de cuisson et sers avec le riz.",
+        ],
+        prep_time_min=12,
+        utensils="1 poêle, 1 casserole",
+        est_cost_per_portion=2.40,
+        balanced_summary="Colin • Courgettes & Citron (Vit. C) • Riz",
+        contains_gluten=False,
+        iron_rich=False,
+        est_kcal=400,
     ),
 ]
 
@@ -437,10 +543,12 @@ class MealPlanner:
     def __init__(
         self,
         db: Optional[RepasDB] = None,
+        channel_id: Optional[str] = None,
         api_key: Optional[str] = None,
         client: Any = None,
     ):
         self.db = db or RepasDB(":memory:")
+        self.channel_id = str(channel_id) if channel_id is not None and str(channel_id).strip() else self.db.default_channel_id
         self.api_key = os.getenv("GEMINI_API_KEY") if api_key is None else api_key
         if self.api_key in (None, "", "your_gemini_api_key_here"):
             self.api_key = None
@@ -484,6 +592,18 @@ class MealPlanner:
         if has_monoprix and not has_leclerc:
             return "monoprix"
         return None
+
+    def detect_requested_lunches(self, user_text: str) -> Set[str]:
+        """Détecte les déjeuners explicitement demandés en mode dinner_only."""
+        norm = normalize_text(user_text)
+        requested: Set[str] = set()
+        if any(p in norm for p in ("tous les midis", "tout les midis", "avec les midis", "tupperware toute la semaine")):
+            return {lunch for _, lunch in ALL_WEEK_PAIRS}
+        for _, lunch_day in ALL_WEEK_PAIRS:
+            day_word = normalize_text(lunch_day.split()[0])
+            if f"{day_word} midi" in norm or f"midi {day_word}" in norm:
+                requested.add(lunch_day)
+        return requested
 
     def _is_pantry_item(self, item_name: str, pantry_items: List[Dict[str, str]]) -> bool:
         item_norm = normalize_text(item_name)
@@ -597,56 +717,87 @@ class MealPlanner:
     # =================================================================
 
     def _build_system_prompt(self, profile: Dict[str, str]) -> str:
+        owner = profile.get("owner_name") or "l'utilisateur"
         equipment = profile.get("equipment") or "1 poêle, 1 casserole, micro-ondes"
         max_prep = self._get_max_prep_min(profile)
         max_cost = self._get_max_cost(profile)
         dislikes = profile.get("dislikes") or "aucun"
         prefs = profile.get("preferences") or "aucune préférence particulière"
+        dietary_goals = (profile.get("dietary_goals") or "").strip()
+        meal_mode = (profile.get("meal_mode") or "tupperware_x2").strip()
+
+        goals_block = ""
+        if dietary_goals:
+            goals_block = (
+                f"\nOBJECTIFS & CONTRAINTES NUTRITIONNELLES (PRIORITAIRES) :\n"
+                f"- {dietary_goals}\n"
+            )
+            if any(k in normalize_text(dietary_goals) for k in ("calor", "kcal", "deficit")):
+                goals_block += (
+                    "- Renseigne obligatoirement estimated_kcal_per_portion (estimation réaliste en kcal par portion, cible ~400-550 kcal).\n"
+                )
+
+        if meal_mode == "dinner_only":
+            rhythm_block = (
+                "1. PÉRIODE & RYTHME (DÎNERS UNIQUEMENT PAR DÉFAUT) :\n"
+                "   - Duos possibles : (Lundi soir, Mardi midi), (Mardi soir, Mercredi midi), (Mercredi soir, Jeudi midi), (Jeudi soir, Vendredi midi).\n"
+                "   - PAR DÉFAUT, planifie UNIQUEMENT les DÎNERS du Lundi soir au Jeudi soir en 1 PORTION (pas de créneau déjeuner le midi).\n"
+                "   - EXCEPTION : si le message demande explicitement un ou plusieurs midis (ex: 'j'ai besoin de mercredi midi'), "
+                "cuisine le dîner de la veille en 2 PORTIONS et ajoute ce créneau déjeuner tupperware (is_cooked=false).\n"
+                "2. QUANTITÉS :\n"
+                "   - Pour un dîner sans déjeuner le lendemain : recipe_ingredients pour 1 portion.\n"
+                "   - Pour un dîner avec tupperware demandé le lendemain : recipe_ingredients pour 2 portions.\n"
+            )
+        else:
+            rhythm_block = (
+                "1. PÉRIODE & CRÉNEAUX :\n"
+                "   - Présent en appartement du Lundi soir au Vendredi midi.\n"
+                "   - Duos possibles : (Lundi soir, Mardi midi), (Mardi soir, Mercredi midi), (Mercredi soir, Jeudi midi), (Jeudi soir, Vendredi midi).\n"
+                "   - Planifie UNIQUEMENT les duos restants selon la date courante ou la demande explicite.\n"
+                "2. RÈGLE D'OR DU TUPPERWARE :\n"
+                "   - L'étudiant ne cuisine JAMAIS le midi.\n"
+                "   - Chaque dîner préparé le soir est cuisiné en DOUBLE PORTION (1 part le soir + 1 part en tupperware le lendemain midi).\n"
+                "   - Les déjeuners ont toujours is_cooked=false.\n"
+            )
 
         return (
-            "Tu es MealOps, un chef cuisinier expert en logistique et organisation des repas pour un étudiant.\n"
+            f"Tu es MealOps, un chef cuisinier expert en organisation des repas pour {owner}.\n"
             "Ta mission est de concevoir un planning de repas équilibrés et la liste de courses optimale.\n\n"
-            "PROFIL FIXE DE L'ÉTUDIANT :\n"
+            f"PROFIL FIXE :\n"
             f"- Matériel disponible : {equipment}\n"
             f"- Temps de préparation maximum : {max_prep} minutes\n"
-            f"- Budget maximum par repas (1 portion) : {max_cost:.2f} € (soit {max_cost * 2:.2f} € la double portion)\n"
+            f"- Budget maximum par repas (1 portion) : {max_cost:.2f} €\n"
             f"- Aliments bannis / allergies (INTERDITS) : {dislikes}\n"
-            f"- Préférences / goûts : {prefs}\n\n"
+            f"- Préférences / goûts : {prefs}\n"
+            f"{goals_block}\n"
             "RÈGLES LOGISTIQUES STRICTES :\n"
-            "1. PÉRIODE & CRÉNEAUX :\n"
-            "   - Présent en appartement du Lundi soir au Vendredi midi.\n"
-            "   - Duos possibles : (Lundi soir, Mardi midi), (Mardi soir, Mercredi midi), (Mercredi soir, Jeudi midi), (Jeudi soir, Vendredi midi).\n"
-            "   - Planifie UNIQUEMENT les duos restants selon la date courante ou la demande explicite.\n"
-            "2. RÈGLE D'OR DU TUPPERWARE :\n"
-            "   - L'étudiant ne cuisine JAMAIS le midi.\n"
-            "   - Chaque dîner préparé le soir est cuisiné en DOUBLE PORTION (1 part le soir + 1 part en tupperware le lendemain midi).\n"
-            "   - Les déjeuners ont toujours is_cooked=false.\n"
-            "3. PRIORITÉ ABSOLUE AUX RESTES DU WEEK-END :\n"
-            "   - Intègre en priorité dès le premier créneau les plats et ingrédients mentionnés par l'étudiant.\n"
+            f"{rhythm_block}"
+            "3. PRIORITÉ ABSOLUE AUX RESTES :\n"
+            "   - Intègre en priorité dès le premier créneau les plats et ingrédients mentionnés dans le message.\n"
             "4. ÉQUILIBRE ALIMENTAIRE OBLIGATOIRE :\n"
             "   - Chaque dîner cuisiné (is_cooked=true) DOIT inclure : 1 protéine + 1 légume + 1 féculent.\n"
             "   - Renseigne balanced_summary au format court 'Protéine • Légume • Féculent'.\n"
             "5. PLACARD & COURSES :\n"
-            "   - Ne mets JAMAIS dans shopping_list un article déjà listé dans le placard de l'étudiant.\n"
+            "   - Ne mets JAMAIS dans shopping_list un article déjà listé dans le placard.\n"
             "   - Liste ces articles utilisés dans pantry_staples_used.\n"
             "   - Donne dans estimated_price une estimation réaliste en euros (> 0) de chaque produit à acheter.\n"
             "   - N'INVENTE JAMAIS de promotions : utilise uniquement les promos explicitement fournies.\n"
             "6. RECETTE DÉTAILLÉE POUR DÉBUTANT :\n"
-            "   - Pour chaque dîner cuisiné (is_cooked=true) : recipe_ingredients (quantités pour 2 portions) et recipe_steps (4 à 7 étapes concrètes : feu, durées, sel/poivre, cuisson).\n"
+            "   - Pour chaque dîner cuisiné (is_cooked=true) : recipe_ingredients et recipe_steps (4 à 7 étapes concrètes : feu, durées, sel/poivre, cuisson).\n"
             "   - Laisse recipe_ingredients et recipe_steps vides pour les déjeuners/tupperwares et restes.\n"
         )
 
     def _format_context_block(self) -> str:
-        pantry = self.db.get_pantry()
+        pantry = self.db.get_pantry(channel_id=self.channel_id)
         pantry_text = ", ".join(p["display_name"] for p in pantry) if pantry else "Aucun"
 
-        recent = self.db.get_recent_meals(days=21, limit=12)
+        recent = self.db.get_recent_meals(days=21, limit=12, channel_id=self.channel_id)
         recent_text = (
             "\n".join(f"- {m['dish_title']} ({m['cooked_date']})" for m in recent)
             if recent else "Aucun plat récent enregistré."
         )
 
-        favs = self.db.get_favorite_meals(limit=10)
+        favs = self.db.get_favorite_meals(limit=10, channel_id=self.channel_id)
         favs_text = (
             "\n".join(f"- {m['dish_title']}" for m in favs)
             if favs else "Aucun favori enregistré."
@@ -738,6 +889,13 @@ class MealPlanner:
             except Exception as err:
                 logger.warning("Seconde tentative Gemini échouée (%s).", err)
 
+        meal_mode = (profile.get("meal_mode") or "tupperware_x2").strip()
+        raw_schedule = parsed_data.get("schedule", [])
+        lunch_days_present = {
+            s.get("day") for s in raw_schedule if s.get("meal_type") == "Déjeuner" or not s.get("is_cooked", True) and "midi" in str(s.get("day", "")).lower()
+        }
+        pair_map = dict(ALL_WEEK_PAIRS)
+
         schedule = [
             MealSlot(
                 day=s["day"],
@@ -752,15 +910,21 @@ class MealPlanner:
                 ingredients=list(s.get("recipe_ingredients") or []),
                 steps=list(s.get("recipe_steps") or []),
                 cost_per_portion=float(s.get("cost_per_portion_eur") or 0.0),
+                estimated_kcal=int(s.get("estimated_kcal_per_portion") or 0),
+                portions=(
+                    1
+                    if meal_mode == "dinner_only" and s.get("is_cooked", True) and pair_map.get(s["day"]) not in lunch_days_present
+                    else 2
+                ),
             )
-            for s in parsed_data.get("schedule", [])
+            for s in raw_schedule
         ]
 
         preparations = [
             PlannedPreparation(
                 slot_name=p.get("slot_name", "Préparation"),
                 recipe_title=p.get("recipe_title", ""),
-                portions=int(p.get("portions") or 2),
+                portions=int(p.get("portions") or (1 if meal_mode == "dinner_only" else 2)),
                 dinner_day=p.get("dinner_day", ""),
                 lunch_day=p.get("lunch_day", ""),
                 is_weekend_item=bool(p.get("is_weekend_item", False)),
@@ -771,7 +935,7 @@ class MealPlanner:
             for p in parsed_data.get("preparations", [])
         ]
 
-        pantry_items = self.db.get_pantry()
+        pantry_items = self.db.get_pantry(channel_id=self.channel_id)
         shopping_list, comparison, staples_used = self._enrich_shopping_list(
             raw_items=parsed_data.get("shopping_list", []),
             pantry_items=pantry_items,
@@ -806,13 +970,19 @@ class MealPlanner:
         current_date: Optional[datetime] = None,
     ) -> int:
         norm_text = normalize_text(user_text)
-        if "mercredi" in norm_text:
+        # Ne pas confondre un midi ponctuel ("avec mercredi midi") avec le jour de début du planning
+        cleaned = re.sub(
+            r"\b(?:lundi|mardi|mercredi|jeudi|vendredi)\s+midi\b|\bmidi\s+(?:lundi|mardi|mercredi|jeudi|vendredi)\b",
+            "",
+            norm_text,
+        )
+        if "mercredi" in cleaned:
             return 2
-        if "jeudi" in norm_text:
+        if "jeudi" in cleaned:
             return 3
-        if "mardi" in norm_text:
+        if "mardi" in cleaned:
             return 1
-        if "lundi" in norm_text or "semaine" in norm_text:
+        if "lundi" in cleaned or "semaine" in cleaned:
             return 0
         now = current_date or datetime.now()
         return now.weekday() if now.weekday() in (0, 1, 2, 3) else 0
@@ -864,11 +1034,15 @@ class MealPlanner:
         max_cost = self._get_max_cost(profile)
         max_prep = self._get_max_prep_min(profile)
         dislikes_tokens = _tokenize(profile.get("dislikes", ""))
+        goals_norm = normalize_text(profile.get("dietary_goals", ""))
+        limit_gluten = "gluten" in goals_norm
 
-        def is_allowed(r: Recipe, check_recent: bool = True) -> bool:
+        def is_allowed(r: Recipe, check_recent: bool = True, check_gluten: bool = True) -> bool:
             if r.est_cost_per_portion > max_cost * BUDGET_TOLERANCE:
                 return False
             if r.prep_time_min > max_prep:
+                return False
+            if check_gluten and limit_gluten and r.contains_gluten:
                 return False
             if dislikes_tokens:
                 recipe_text = r.title + " " + " ".join(i.name for i in r.ingredients)
@@ -878,11 +1052,14 @@ class MealPlanner:
                 return False
             return True
 
-        filtered = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=True)]
+        filtered = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=True, check_gluten=True)]
         if filtered:
             return filtered
-        relaxed_recent = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=False)]
-        return relaxed_recent if relaxed_recent else list(RECIPE_CATALOG)
+        relaxed_recent = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=False, check_gluten=True)]
+        if relaxed_recent:
+            return relaxed_recent
+        relaxed_gluten = [r for r in RECIPE_CATALOG if is_allowed(r, check_recent=False, check_gluten=False)]
+        return relaxed_gluten if relaxed_gluten else list(RECIPE_CATALOG)
 
     def _score_recipe(
         self,
@@ -890,10 +1067,17 @@ class MealPlanner:
         raw_inventory: List[str],
         used_ids: Set[str],
         pantry_items: List[Dict[str, str]],
+        dietary_goals: str = "",
     ) -> float:
         if recipe.id in used_ids:
             return -100.0
         score = 10.0
+        goals_norm = normalize_text(dietary_goals)
+        if "fer" in goals_norm and recipe.iron_rich:
+            score += 12.0
+        if ("calor" in goals_norm or "kcal" in goals_norm or "deficit" in goals_norm) and recipe.est_kcal <= 480:
+            score += 6.0
+
         norm_inv = [normalize_text(it) for it in raw_inventory]
 
         for ing in recipe.ingredients:
@@ -926,9 +1110,16 @@ class MealPlanner:
         start_index = self.detect_start_day_index(user_text, current_date=current_date)
         active_pairs = ALL_WEEK_PAIRS[start_index:] or [ALL_WEEK_PAIRS[-1]]
 
-        pantry_items = self.db.get_pantry()
-        recent_titles = {normalize_text(m["dish_title"]) for m in self.db.get_recent_meals(days=21)}
+        pantry_items = self.db.get_pantry(channel_id=self.channel_id)
+        recent_titles = {
+            normalize_text(m["dish_title"])
+            for m in self.db.get_recent_meals(days=21, channel_id=self.channel_id)
+        }
         candidates = self._filter_catalog(profile, recent_titles)
+        dietary_goals = profile.get("dietary_goals", "")
+        meal_mode = (profile.get("meal_mode") or "tupperware_x2").strip()
+        requested_lunches = self.detect_requested_lunches(user_text)
+        show_kcal = any(k in normalize_text(dietary_goals) for k in ("calor", "kcal", "deficit"))
 
         schedule: List[MealSlot] = []
         preparations: List[PlannedPreparation] = []
@@ -940,6 +1131,7 @@ class MealPlanner:
         cooking_slots: List[Tuple[str, str]] = []
 
         for idx, (dinner_day, lunch_day) in enumerate(active_pairs):
+            include_lunch = (meal_mode != "dinner_only") or (lunch_day in requested_lunches)
             if ready_pool and idx == 0:
                 first_dish = ready_pool.pop(0)
                 weekend_items_used.append(first_dish)
@@ -952,40 +1144,42 @@ class MealPlanner:
                         notes="À réchauffer en priorité (fraîcheur maximale)",
                         prep_time_min=3,
                         utensils="Micro-ondes",
+                        portions=2 if include_lunch else 1,
                     )
                 )
-                if ready_pool:
-                    second_dish = ready_pool.pop(0)
-                    weekend_items_used.append(second_dish)
-                    schedule.append(
-                        MealSlot(
-                            day=lunch_day,
-                            meal_type="Déjeuner",
-                            dish_title=f"Reste : {second_dish}",
-                            is_cooked=False,
-                            notes="Tupperware maison prêt à emporter (0 min cuisine)",
-                            prep_time_min=0,
+                if include_lunch:
+                    if ready_pool:
+                        second_dish = ready_pool.pop(0)
+                        weekend_items_used.append(second_dish)
+                        schedule.append(
+                            MealSlot(
+                                day=lunch_day,
+                                meal_type="Déjeuner",
+                                dish_title=f"Reste : {second_dish}",
+                                is_cooked=False,
+                                notes="Tupperware maison prêt à emporter (0 min cuisine)",
+                                prep_time_min=0,
+                            )
                         )
-                    )
-                else:
-                    schedule.append(
-                        MealSlot(
-                            day=lunch_day,
-                            meal_type="Déjeuner",
-                            dish_title=f"Tupperware maison : {first_dish} (2e part)",
-                            is_cooked=False,
-                            tupperware_origin=dinner_day,
-                            notes="Réchauffage simple au micro-ondes (0 min cuisine)",
-                            prep_time_min=0,
+                    else:
+                        schedule.append(
+                            MealSlot(
+                                day=lunch_day,
+                                meal_type="Déjeuner",
+                                dish_title=f"Tupperware maison : {first_dish} (2e part)",
+                                is_cooked=False,
+                                tupperware_origin=dinner_day,
+                                notes="Réchauffage simple au micro-ondes (0 min cuisine)",
+                                prep_time_min=0,
+                            )
                         )
-                    )
                 preparations.append(
                     PlannedPreparation(
                         slot_name="Restes",
                         recipe_title=first_dish,
-                        portions=2,
+                        portions=2 if include_lunch else 1,
                         dinner_day=dinner_day,
-                        lunch_day=lunch_day,
+                        lunch_day=lunch_day if include_lunch else "",
                         is_weekend_item=True,
                         source_notes="Plat déjà préparé",
                         prep_time_min=3,
@@ -998,47 +1192,59 @@ class MealPlanner:
         norm_inventory = [normalize_text(it) for it in raw_inventory]
 
         for dinner_day, lunch_day in cooking_slots:
-            pool = [r for r in candidates if r.id not in used_ids] or list(RECIPE_CATALOG)
+            include_lunch = (meal_mode != "dinner_only") or (lunch_day in requested_lunches)
+            portions = 2 if include_lunch else 1
+
+            pool = [r for r in candidates if r.id not in used_ids] or list(candidates)
             best_recipe = max(
                 pool,
-                key=lambda r: self._score_recipe(r, raw_inventory, used_ids, pantry_items),
+                key=lambda r: self._score_recipe(r, raw_inventory, used_ids, pantry_items, dietary_goals),
             )
             used_ids.add(best_recipe.id)
 
+            dinner_note = (
+                "Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)"
+                if include_lunch
+                else "1 portion (dîner uniquement)"
+            )
             schedule.append(
                 MealSlot(
                     day=dinner_day,
                     meal_type="Dîner",
                     dish_title=best_recipe.title,
                     is_cooked=True,
-                    notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)",
+                    notes=dinner_note,
                     prep_time_min=best_recipe.prep_time_min,
                     utensils=best_recipe.utensils,
                     balanced_summary=best_recipe.balanced_summary,
                     ingredients=[_format_ingredient(i) for i in best_recipe.ingredients],
                     steps=list(best_recipe.steps) or [best_recipe.instructions_brief],
                     cost_per_portion=best_recipe.est_cost_per_portion,
+                    estimated_kcal=best_recipe.est_kcal if show_kcal else 0,
+                    portions=portions,
                 )
             )
-            schedule.append(
-                MealSlot(
-                    day=lunch_day,
-                    meal_type="Déjeuner",
-                    dish_title=f"Tupperware : {best_recipe.title}",
-                    is_cooked=False,
-                    tupperware_origin=dinner_day,
-                    notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
-                    prep_time_min=0,
-                    cost_per_portion=best_recipe.est_cost_per_portion,
+            if include_lunch:
+                schedule.append(
+                    MealSlot(
+                        day=lunch_day,
+                        meal_type="Déjeuner",
+                        dish_title=f"Tupperware : {best_recipe.title}",
+                        is_cooked=False,
+                        tupperware_origin=dinner_day,
+                        notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
+                        prep_time_min=0,
+                        cost_per_portion=best_recipe.est_cost_per_portion,
+                        estimated_kcal=best_recipe.est_kcal if show_kcal else 0,
+                    )
                 )
-            )
             preparations.append(
                 PlannedPreparation(
                     slot_name=f"Préparation {len(preparations) + 1}",
                     recipe_title=best_recipe.title,
-                    portions=2,
+                    portions=portions,
                     dinner_day=dinner_day,
-                    lunch_day=lunch_day,
+                    lunch_day=lunch_day if include_lunch else "",
                     is_weekend_item=False,
                     source_notes=f"~{best_recipe.prep_time_min} min | {best_recipe.utensils}",
                     prep_time_min=best_recipe.prep_time_min,
@@ -1102,7 +1308,7 @@ class MealPlanner:
         current_date: Optional[datetime] = None,
         store_override: Optional[str] = None,
     ) -> WeeklyPlan:
-        profile = self.db.get_profile()
+        profile = self.db.get_profile(channel_id=self.channel_id)
         forced_store = store_override if store_override in VALID_STORES else self.detect_requested_store(user_text)
         if not forced_store:
             default_store = profile.get("default_store", "auto")
@@ -1170,12 +1376,17 @@ class MealPlanner:
         return "Épicerie salée"
 
     def swap_day(self, plan: WeeklyPlan, dinner_day: str, reason: str = "") -> WeeklyPlan:
-        """Remplace uniquement un duo (dîner + tupperware lendemain) en conservant les autres jours."""
+        """Remplace uniquement un soir (et son tupperware lendemain s'il existe)."""
         lunch_day = next((l for d, l in ALL_WEEK_PAIRS if d == dinner_day), None)
         if not lunch_day:
             raise ValueError(f"Jour inconnu : {dinner_day!r}")
 
-        profile = self.db.get_profile()
+        has_lunch = any(s.day == lunch_day for s in plan.schedule)
+        portions = 2 if has_lunch else 1
+
+        profile = self.db.get_profile(channel_id=self.channel_id)
+        dietary_goals = profile.get("dietary_goals", "")
+        show_kcal = any(k in normalize_text(dietary_goals) for k in ("calor", "kcal", "deficit"))
         other_titles = [
             s.dish_title for s in plan.schedule
             if s.is_cooked and s.day != dinner_day
@@ -1189,9 +1400,10 @@ class MealPlanner:
 
         if self.client:
             try:
-                reason_block = f"Contrainte / envie de l'utilisateur : \"{reason.strip()}\"" if reason.strip() else "Propose une alternative variée et équilibrée."
+                reason_block = f"Contrainte / envie : \"{reason.strip()}\"" if reason.strip() else "Propose une alternative variée et équilibrée."
+                scope_label = f"le duo ({dinner_day}, {lunch_day}) en 2 portions" if has_lunch else f"UNIQUEMENT le dîner {dinner_day} en 1 portion (sans déjeuner le lendemain)"
                 prompt = (
-                    f"Remplace UNIQUEMENT le duo ({dinner_day}, {lunch_day}).\n"
+                    f"Remplace {scope_label}.\n"
                     f"Ancien plat à remplacer : {old_title}\n"
                     f"Autres plats DÉJÀ prévus cette semaine (à ne pas dupliquer) : {', '.join(other_titles) or 'aucun'}\n"
                     f"{reason_block}\n\n"
@@ -1211,29 +1423,33 @@ class MealPlanner:
                     meal_type="Dîner",
                     dish_title=d_raw["dish_title"],
                     is_cooked=True,
-                    notes=d_raw.get("notes") or "Cuisiner en DOUBLE portion (tupperware demain midi)",
+                    notes=d_raw.get("notes") or ("Cuisiner en DOUBLE portion (tupperware demain midi)" if has_lunch else "1 portion (dîner uniquement)"),
                     prep_time_min=int(d_raw.get("prep_time_min") or 10),
                     utensils=d_raw.get("utensils", ""),
                     balanced_summary=d_raw.get("balanced_summary", ""),
                     ingredients=list(d_raw.get("recipe_ingredients") or []),
                     steps=list(d_raw.get("recipe_steps") or []),
                     cost_per_portion=float(d_raw.get("cost_per_portion_eur") or 0.0),
+                    estimated_kcal=int(d_raw.get("estimated_kcal_per_portion") or 0),
+                    portions=portions,
                 )
-                new_lunch = MealSlot(
-                    day=lunch_day,
-                    meal_type="Déjeuner",
-                    dish_title=l_raw.get("dish_title") or f"Tupperware : {new_dinner.dish_title}",
-                    is_cooked=False,
-                    tupperware_origin=dinner_day,
-                    notes=l_raw.get("notes") or "Reste de la veille en tupperware — 0 min de cuisine le midi",
-                    prep_time_min=0,
-                    cost_per_portion=new_dinner.cost_per_portion,
-                )
+                if has_lunch:
+                    new_lunch = MealSlot(
+                        day=lunch_day,
+                        meal_type="Déjeuner",
+                        dish_title=l_raw.get("dish_title") or f"Tupperware : {new_dinner.dish_title}",
+                        is_cooked=False,
+                        tupperware_origin=dinner_day,
+                        notes=l_raw.get("notes") or "Reste de la veille en tupperware — 0 min de cuisine le midi",
+                        prep_time_min=0,
+                        cost_per_portion=new_dinner.cost_per_portion,
+                        estimated_kcal=new_dinner.estimated_kcal,
+                    )
                 staples_added = list(data.get("pantry_staples_used") or [])
             except Exception as exc:
                 logger.warning("swap_day Gemini échoué (%s) — repli sur le catalogue local.", exc)
 
-        if new_dinner is None or new_lunch is None:
+        if new_dinner is None:
             avoid = {normalize_text(t) for t in other_titles + [old_title]}
             reason_tokens = _tokenize(reason)
             candidates = self._filter_catalog(profile, avoid)
@@ -1248,30 +1464,34 @@ class MealPlanner:
                 meal_type="Dîner",
                 dish_title=chosen.title,
                 is_cooked=True,
-                notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)",
+                notes="Cuisiner en DOUBLE portion (1 part ce soir + 1 part en tupperware pour demain midi)" if has_lunch else "1 portion (dîner uniquement)",
                 prep_time_min=chosen.prep_time_min,
                 utensils=chosen.utensils,
                 balanced_summary=chosen.balanced_summary,
                 ingredients=[_format_ingredient(i) for i in chosen.ingredients],
                 steps=list(chosen.steps),
                 cost_per_portion=chosen.est_cost_per_portion,
+                estimated_kcal=chosen.est_kcal if show_kcal else 0,
+                portions=portions,
             )
-            new_lunch = MealSlot(
-                day=lunch_day,
-                meal_type="Déjeuner",
-                dish_title=f"Tupperware : {chosen.title}",
-                is_cooked=False,
-                tupperware_origin=dinner_day,
-                notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
-                prep_time_min=0,
-                cost_per_portion=chosen.est_cost_per_portion,
-            )
+            if has_lunch:
+                new_lunch = MealSlot(
+                    day=lunch_day,
+                    meal_type="Déjeuner",
+                    dish_title=f"Tupperware : {chosen.title}",
+                    is_cooked=False,
+                    tupperware_origin=dinner_day,
+                    notes="Reste de la veille en tupperware — 0 min de cuisine le midi",
+                    prep_time_min=0,
+                    cost_per_portion=chosen.est_cost_per_portion,
+                    estimated_kcal=chosen.est_kcal if show_kcal else 0,
+                )
 
         new_schedule: List[MealSlot] = []
         for s in plan.schedule:
             if s.day == dinner_day:
                 new_schedule.append(new_dinner)
-            elif s.day == lunch_day:
+            elif has_lunch and s.day == lunch_day and new_lunch is not None:
                 new_schedule.append(new_lunch)
             else:
                 new_schedule.append(s)
@@ -1283,9 +1503,9 @@ class MealPlanner:
                     PlannedPreparation(
                         slot_name=p.slot_name,
                         recipe_title=new_dinner.dish_title,
-                        portions=2,
+                        portions=portions,
                         dinner_day=dinner_day,
-                        lunch_day=lunch_day,
+                        lunch_day=lunch_day if has_lunch else "",
                         is_weekend_item=False,
                         source_notes=f"~{new_dinner.prep_time_min} min | {new_dinner.utensils}",
                         prep_time_min=new_dinner.prep_time_min,
@@ -1295,8 +1515,7 @@ class MealPlanner:
             else:
                 new_preparations.append(p)
 
-        # Recalcul complet des courses depuis les dîners conservés + le nouveau plat
-        pantry_items = self.db.get_pantry()
+        pantry_items = self.db.get_pantry(channel_id=self.channel_id)
         raw_items = self._ingredients_from_slots(new_schedule)
         # Filtre les ingrédients déjà déclarés dans weekend_items_used
         weekend_norm = [normalize_text(w) for w in plan.weekend_items_used]

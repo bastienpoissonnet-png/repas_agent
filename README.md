@@ -119,6 +119,13 @@ sudo docker compose logs -f
 1. `/profil definir` avec `ville_leclerc`, `ville_monoprix`, ton `materiel` et tes `bannis`.
 2. `/prix synchro` pour pré-remplir ta base avec les prix Open Prices récents (puis envoie une photo de ticket à chaque passage en caisse).
 
+### Optionnel : mode multi-salons (profils isolés, prix partagés)
+Un seul conteneur peut gérer plusieurs salons Discord :
+- La table **`prices`** (tickets, promos, Open Prices) est **partagée** entre tous les salons.
+- Les tables **`profile`**, **`pantry`** et **`meal_history`** sont **cloisonnées par `channel_id`**.
+- Ajoute `FANNY_CHANNEL_ID=1587781450525180005` dans `.env` pour activer le salon de Fanny (pré-configuré en mode `dinner_only` lundi soir → jeudi soir, limiter le gluten, riche en fer + vitamine C, déficit calorique avec kcal, Google Tasks désactivé ; elle peut préciser `"avec mercredi midi"` si elle a besoin d'un tupperware ponctuel).
+- Ajuste son budget à tout moment depuis son salon avec `/profil definir budget_max:...`.
+
 ### Optionnel : activer la synchronisation Google Tasks
 1. Dans [Google Cloud Console](https://console.cloud.google.com/), active **Google Tasks API** (`tasks.googleapis.com`).
 2. **Écran de consentement OAuth** : type *Externe*, mode *Test*, ajoute ton adresse `@gmail.com` dans *Utilisateurs tests*.

@@ -251,7 +251,7 @@ class OpenPricesClient:
     def sync_all_stores(self, db: RepasDB, max_items_per_store: int = 100) -> Dict[str, Any]:
         """Synchronise E.Leclerc et Monoprix dans SQLite sans lever d'exception fatale."""
         purged = db.purge_expired_promos()
-        profile = db.get_profile()
+        targets = db.get_store_sync_targets()
         summary: Dict[str, Any] = {
             "synced": {},
             "locations": {},
@@ -260,8 +260,9 @@ class OpenPricesClient:
         }
 
         for store in VALID_STORES:
-            city = profile.get(f"{store}_city", "").strip()
-            raw_loc_id = profile.get(f"{store}_location_id", "").strip()
+            owner_channel_id, city, raw_loc_id = targets.get(store, (db.default_channel_id, "", ""))
+            city = city.strip()
+            raw_loc_id = raw_loc_id.strip()
             loc_id = int(raw_loc_id) if raw_loc_id.isdigit() else None
 
             try:
@@ -272,7 +273,11 @@ class OpenPricesClient:
                     max_items=max_items_per_store,
                 )
                 if resolved and resolved.get("id"):
-                    db.set_profile_field(f"{store}_location_id", str(resolved["id"]))
+                    db.set_profile_field(
+                        f"{store}_location_id",
+                        str(resolved["id"]),
+                        channel_id=owner_channel_id,
+                    )
                     summary["locations"][store] = resolved
                 elif loc_id:
                     summary["locations"][store] = {"id": loc_id, "osm_address_city": city}

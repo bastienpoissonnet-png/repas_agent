@@ -551,5 +551,133 @@ class TestGoogleTasksClient(unittest.TestCase):
         self.assertTrue(posted_titles[-1].startswith("🍱 Menu"))
 
 
+class TestMultiChannelAndFanny(unittest.TestCase):
+    def test_legacy_v2_migration_preserves_all_data(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "repas.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE prices (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    store TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    unit_quantity TEXT DEFAULT '',
+                    department TEXT DEFAULT 'Épicerie salée',
+                    source TEXT NOT NULL,
+                    promo_details TEXT DEFAULT '',
+                    observed_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(product_key, store, source)
+                );
+                INSERT INTO prices (product_key, display_name, store, price, source, observed_at, created_at)
+                VALUES ('poulet', 'Poulet', 'leclerc', 5.50, 'ticket', '2026-12-28', '2026-12-28T10:00:00');
+
+                CREATE TABLE profile (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO profile VALUES ('leclerc_city', 'Niort');
+                INSERT INTO profile VALUES ('pantry_seeded', '1');
+
+                CREATE TABLE pantry (item_key TEXT PRIMARY KEY, display_name TEXT NOT NULL, category TEXT DEFAULT 'Placard');
+                INSERT INTO pantry VALUES ('riz basmati', 'Riz basmati', 'Féculents');
+
+                CREATE TABLE meal_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dish_title TEXT NOT NULL,
+                    normalized_title TEXT NOT NULL,
+                    cooked_date TEXT NOT NULL,
+                    day_label TEXT DEFAULT '',
+                    cost_per_portion REAL DEFAULT 0.0,
+                    is_favorite INTEGER DEFAULT 0,
+                    ingredients_json TEXT DEFAULT '[]',
+                    steps_json TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO meal_history (dish_title, normalized_title, cooked_date, created_at)
+                VALUES ('Poulet curry', 'poulet curry', '2026-12-28', '2026-12-28T10:00:00');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            db = RepasDB(db_path, default_channel_id="111")
+            self.assertEqual(db.get_price_stats()["total"], 1)
+            self.assertEqual(db.get_profile("111")["leclerc_city"], "Niort")
+            self.assertEqual([p["display_name"] for p in db.get_pantry("111")], ["Riz basmati"])
+            self.assertEqual(len(db.get_recent_meals(days=30, channel_id="111")), 1)
+
+            # Nouveau salon Fanny totalement isolé mais partageant les prix
+            db.ensure_channel_initialized("222", preset="fanny")
+            self.assertEqual(db.get_profile("222")["meal_mode"], "dinner_only")
+            self.assertEqual(db.get_profile("222")["google_tasks_enabled"], "false")
+            self.assertEqual(len(db.get_recent_meals(days=30, channel_id="222")), 0)
+            self.assertIsNotNone(db.find_best_price("poulet", "leclerc"))
+
+            # get_store_sync_targets retrouve la ville configurée chez Bastien
+            targets = db.get_store_sync_targets()
+            self.assertEqual(targets["leclerc"][0], "111")
+            self.assertEqual(targets["leclerc"][1], "Niort")
+
+    def test_fanny_dinner_only_gluten_free_and_optional_lunch(self):
+        db = RepasDB(":memory:", default_channel_id="bastien")
+        db.ensure_channel_initialized("fanny", preset="fanny")
+
+        planner = MealPlanner(db=db, channel_id="fanny", api_key="", client=None)
+        plan = planner.build_plan("rien", current_date=datetime(2026, 10, 5))
+
+        # 4 dîners uniquement, aucun déjeuner
+        self.assertEqual(
+            [s.day for s in plan.schedule],
+            ["Lundi soir", "Mardi soir", "Mercredi soir", "Jeudi soir"],
+        )
+        for s in plan.schedule:
+            self.assertEqual(s.portions, 1)
+            self.assertGreater(s.estimated_kcal, 0)
+            self.assertNotIn("penne", s.dish_title.lower())
+            self.assertNotIn("pâtes", s.dish_title.lower())
+
+        # Embeds quotidiens : 4 cartes avec kcal et "1 portion"
+        embeds = bot.create_daily_embeds(plan)
+        self.assertEqual(len(embeds), 4)
+        self.assertIn("kcal", embeds[0].fields[0].value)
+        self.assertIn("1 portion", embeds[0].fields[1].name)
+
+        # Demande ponctuelle de mercredi midi -> uniquement mercredi midi ajouté + mardi soir à 2 portions
+        plan_with_lunch = planner.build_plan("avec mercredi midi", current_date=datetime(2026, 10, 5))
+        days = [s.day for s in plan_with_lunch.schedule]
+        self.assertIn("Mercredi midi", days)
+        self.assertNotIn("Mardi midi", days)
+        self.assertNotIn("Jeudi midi", days)
+        self.assertNotIn("Vendredi midi", days)
+        tue_slot = next(s for s in plan_with_lunch.schedule if s.day == "Mardi soir")
+        self.assertEqual(tue_slot.portions, 2)
+
+        # swap_day en mode dinner_only ne crée pas de déjeuner
+        swapped = planner.swap_day(plan, "Mardi soir", reason="sans poulet")
+        self.assertEqual(
+            [s.day for s in swapped.schedule],
+            ["Lundi soir", "Mardi soir", "Mercredi soir", "Jeudi soir"],
+        )
+        self.assertNotIn("poulet", swapped.schedule[1].dish_title.lower())
+
+    def test_channel_isolation_pantry_and_history(self):
+        db = RepasDB(":memory:", default_channel_id="bastien")
+        db.ensure_channel_initialized("fanny", preset="fanny")
+
+        db.add_pantry_item("Sauce soja", "Sauces", channel_id="bastien")
+        bastien_pantry = [p["display_name"] for p in db.get_pantry("bastien")]
+        fanny_pantry = [p["display_name"] for p in db.get_pantry("fanny")]
+        self.assertIn("Sauce soja", bastien_pantry)
+        self.assertNotIn("Sauce soja", fanny_pantry)
+
+        db.add_meal_history("Pâtes bolo", channel_id="bastien")
+        self.assertEqual(len(db.get_recent_meals(channel_id="bastien")), 1)
+        self.assertEqual(len(db.get_recent_meals(channel_id="fanny")), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
